@@ -11,6 +11,8 @@ for (let n = 0; n < distanceBase.length; n++) {
   distanceCode.fill(n, distanceBase[n], distanceBase[n + 1] ?? 32769);
 }
 const distExtra = (c) => Math.max(0, (c >>> 1) - 1);
+const matchBuckets = 5;
+const bucketOf = (distance) => distance <= 8 ? 0 : distance <= 96 ? 1 : distance <= 768 ? 2 : distance <= 6144 ? 3 : 4;
 
 const workspace = {};
 
@@ -25,9 +27,9 @@ function matchTable(data, pitch) {
   const run = scratch('run', Uint16Array, n + 1);
   const children = scratch('children', Int32Array, 65536);
   const heads = new Int32Array(1 << 17).fill(-1);
-  const lengths = scratch('lengths', Uint16Array, 3 * n);
-  const distances = scratch('distances', Uint16Array, 3 * n);
-  lengths.fill(0, 0, 3 * n);
+  const lengths = scratch('lengths', Uint16Array, matchBuckets * n);
+  const distances = scratch('distances', Uint16Array, matchBuckets * n);
+  lengths.fill(0, 0, matchBuckets * n);
   words[n] = run[n] = 0;
   for (let p = n - 1; p >= 0; p--) {
     words[p] = (words[p + 1] << 8) | data[p];
@@ -54,7 +56,7 @@ function matchTable(data, pitch) {
       if (l === 0 && data[p] === data[q]) l = Math.min(same, run[q], max);
       while (l + 4 <= max && words[q + l] === words[p + l]) l += 4;
       while (l < max && data[q + l] === data[p + l]) l++;
-      const at = p + (distance <= 256 ? 0 : distance <= 4096 ? n : 2 * n);
+      const at = p + bucketOf(distance) * n;
       if (l >= 3 && (l > lengths[at] || (l === lengths[at] && distance < distances[at]))) {
         lengths[at] = l;
         distances[at] = distance;
@@ -83,7 +85,7 @@ function matchTable(data, pitch) {
     for (let distance = pitch; distance && lengths[p] < max && distance <= Math.min(32768, p, 3 * pitch); distance += pitch) {
       const prev = p - distance;
       if ((words[prev] & 0xffffff) !== triple) continue;
-      const at = p + (distance <= 4096 ? n : 2 * n);
+      const at = p + bucketOf(distance) * n;
       const current = lengths[at] || 2;
       if (current === max || data[prev + current] !== data[p + current]) continue;
       let l = Math.min(max, Math.max(3, Math.min(same, run[prev])));
@@ -95,9 +97,11 @@ function matchTable(data, pitch) {
       }
     }
     // Longer-distance alternatives with no extra reach rarely offset their distance cost.
-    if (lengths[n + p] <= lengths[p]) lengths[n + p] = 0;
-    if (lengths[2 * n + p] <= Math.max(lengths[p], lengths[n + p])) {
-      lengths[2 * n + p] = 0;
+    let covered = lengths[p];
+    for (let k = 1; k < matchBuckets; k++) {
+      const at = p + k * n;
+      if (lengths[at] <= covered) lengths[at] = 0;
+      else covered = lengths[at];
     }
   }
   return { lengths, distances };
@@ -265,7 +269,7 @@ function parse(data, matches, blocks) {
       const remaining = end - p;
       let covered = 2;
       let cheapest = Infinity;
-      for (let k = 0; k < 3; k++) {
+      for (let k = 0; k < matchBuckets; k++) {
         const at = p + k * n;
         const max = Math.min(lengths[at], remaining);
         if (max < 3) continue;
@@ -444,7 +448,7 @@ function greedy(data, { lengths, distances }) {
   const n = data.length;
   for (let p = 0; p < n;) {
     let at = p;
-    for (let k = 1; k < 3; k++) {
+    for (let k = 1; k < matchBuckets; k++) {
       const next = p + k * n;
       if (lengths[next] > lengths[at] + 2) at = next;
     }
