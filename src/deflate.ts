@@ -430,19 +430,33 @@ const huffLeft = new Uint16Array(huffWeight.length);
 const huffRight = new Uint16Array(huffWeight.length);
 const huffUse = new Uint16Array(huffWeight.length);
 const huffLists = [new Uint16Array(2 * HUFF_SYMBOLS), new Uint16Array(2 * HUFF_SYMBOLS)];
+const huffKeys = new Float64Array(HUFF_SYMBOLS);
 
 /** Length-limited code lengths by package-merge. */
 export function huffLengths(freq: ArrayLike<number>, maxBits: number): Uint8Array {
   const n = freq.length;
   const out = new Uint8Array(n);
-  const syms: number[] = [];
-  for (let s = 0; s < n; s++) if (freq[s] > 0) syms.push(s);
-  if (syms.length === 0) return out;
-  if (syms.length === 1) { out[syms[0]] = 1; return out; }
-  syms.sort((x, y) => freq[x] - freq[y] || x - y);
-  const count = syms.length;
+  let count = 0;
+  let packed = true;
+  for (let s = 0; s < n; s++) {
+    const weight = freq[s];
+    if (!(weight > 0)) continue;
+    if (!Number.isSafeInteger(weight) || weight >= 0x200000000000) packed = false;
+    huffKeys[count++] = weight * 512 + s;
+  }
+  if (count === 0) return out;
+  const keys = huffKeys.subarray(0, count);
+  if (packed) keys.sort();
+  else {
+    const syms: number[] = [];
+    for (let s = 0; s < n; s++) if (freq[s] > 0) syms.push(s);
+    syms.sort((x, y) => freq[x] - freq[y] || x - y);
+    keys.set(syms);
+  }
+  const symbol = (i: number) => keys[i] & 511;
+  if (count === 1) { out[symbol(0)] = 1; return out; }
   let [cur, next] = huffLists;
-  for (let i = 0; i < count; i++) { cur[i] = i; huffWeight[i] = freq[syms[i]]; }
+  for (let i = 0; i < count; i++) { cur[i] = i; huffWeight[i] = freq[symbol(i)]; }
   let size = count;
   let end = count;
   for (let lvl = 1; lvl < maxBits; lvl++) {
@@ -467,7 +481,7 @@ export function huffLengths(freq: ArrayLike<number>, maxBits: number): Uint8Arra
     huffUse[huffLeft[j]] += used;
     huffUse[huffRight[j]] += used;
   }
-  for (let j = 0; j < count; j++) out[syms[j]] = huffUse[j];
+  for (let j = 0; j < count; j++) out[symbol(j)] = huffUse[j];
   return out;
 }
 

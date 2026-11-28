@@ -1,6 +1,6 @@
 import {
-  type Code, add, addF64x2, and, assemble, eq, equal128, f64, fadd, fle, flt, fn, ge, gt, i32, iff,
-  load8, load16, load32, load64f, load128, le, lt, ltF64x2, mask64x2, min, select128, seq,
+  type Code, add, addF64x2, and, assemble, block, brIf, eq, equal128, f64, fadd, fle, flt, fn, ge, gt, i32, iff,
+  load8, load16, load32, load64f, load128, le, lt, ltF64x2, mask64x2, min, or, select128, seq,
   shl, splatF64, store16, store32, store64f, store128, sub, br, whileDo,
 } from './wasm-code.ts';
 import { aligned, reserve, workspace } from './wasm-memory.ts';
@@ -8,7 +8,12 @@ import { aligned, reserve, workspace } from './wasm-memory.ts';
 const C = i32, zero = C(0), one = C(1), three = C(3), infinity = f64(Infinity);
 const COST_MASK = 511, MAXLEN = 258, REP_LONG = 64, REP_SHORT = 12;
 const at = (base: Code, pos: Code, shift: number) => add(base, shl(pos, C(shift)));
-const parse = fn('parse', {
+const repeatLocals = {
+  d0: 'i32', d1: 'i32', d2: 'i32', d3: 'i32',
+  e0: 'i32', e1: 'i32', e2: 'i32', e3: 'i32',
+  c0: 'f64', c1: 'f64', c2: 'f64', c3: 'f64',
+} as const;
+const makeParse = (count: number) => fn(`parse${count}`, {
   a: 'i32', b: 'i32', nr: 'i32', data: 'i32', starts: 'i32', lens: 'i32', dists: 'i32',
   lit: 'i32', lenC: 'i32', distC: 'i32', distCodes: 'i32', reps: 'i32', repEnds: 'i32',
   cost: 'i32', cl: 'i32', cd: 'i32',
@@ -17,13 +22,15 @@ const parse = fn('parse', {
   top: 'i32', bottom: 'i32', k: 'i32', k0: 'i32', d: 'i32', dist: 'i32', l: 'i32', ca: 'i32',
   c: 'f64', dc: 'f64', nc: 'f64', price: 'f64',
   pair: 'i32', mask: 'i32', base: 'v128', old: 'v128', next: 'v128', better: 'v128',
+  ...repeatLocals,
 }, (g, s) => {
   const i = g('i'), l = g('l'), k = g('k'), r = g('r'), end = g('end');
   const mem = (p: Code) => add(g('data'), p);
   const ca = (p: Code) => at(g('cost'), and(p, C(COST_MASK)), 3);
   const inc = (key: 'i' | 'l' | 'r' | 'end', by = one) => s(key, add(g(key), by));
   const dec = (key: 'k' | 'l') => s(key, sub(g(key), one));
-  const price = (d: Code) => fadd(g('c'), load64f(at(g('distC'), load8(add(g('distCodes'), d)), 3)));
+  const distancePrice = (d: Code) => load64f(at(g('distC'), load8(add(g('distCodes'), d)), 3));
+  const price = (d: Code) => fadd(g('c'), distancePrice(d));
   const update = (length: Code, distance?: Code) => {
     const target = add(i, length);
     return seq(
@@ -44,8 +51,35 @@ const parse = fn('parse', {
     store16(at(g('cl'), pair, 1), length, 2 * lane),
     store16(at(g('cd'), pair, 1), g('d'), 2 * lane),
   ));
+  const position = g('pos');
+  const repeat = (distance: Code, end: Code, setEnd: (value: Code) => Code, initialPrice: Code) => block(
+    iff(le(end, position), seq(
+      brIf(1, lt(position, distance)),
+      brIf(1, gt(add(position, three), g('b'))),
+      brIf(1, sub(load16(mem(position)), load16(mem(sub(position, distance))))),
+      brIf(1, sub(load8(mem(add(position, C(2)))), load8(mem(add(sub(position, distance), C(2)))))),
+      s('end', add(position, three)),
+      whileDo(le(add(g('end'), C(16)), g('b')),
+        iff(equal128(load128(mem(g('end'))), load128(mem(sub(g('end'), distance)))), inc('end', C(16)), br(2))),
+      whileDo(lt(g('end'), g('b')),
+        iff(eq(load8(mem(g('end'))), load8(mem(sub(g('end'), distance)))), inc('end'), br(2))),
+      setEnd(g('end')),
+    )),
+    s('L', min(sub(end, position), C(MAXLEN))),
+    iff(ge(g('L'), three), seq(
+      s('d', distance), s('dc', fadd(g('c'), initialPrice)), match(g('L')),
+      iff(lt(g('L'), C(REP_LONG)), seq(
+        s('top', min(sub(g('L'), one), C(REP_SHORT))), s('l', three),
+        whileDo(le(l, g('top')), match(l), inc('l')),
+      )),
+    )),
+  );
+  const slots = ([0, 1, 2, 3] as const).slice(0, Math.max(0, count));
   return seq(
     s('n', sub(g('b'), g('a'))),
+    ...slots.map(j => seq(
+      s(`d${j}`, load32(g('reps'), 4 * j)), s(`c${j}`, distancePrice(g(`d${j}`))),
+    )),
     whileDo(le(i, C(COST_MASK)), store64f(at(g('cost'), i, 3), infinity), inc('i')),
     store64f(g('cost'), f64(0)),
     s('i', zero),
@@ -54,30 +88,12 @@ const parse = fn('parse', {
       s('pos', add(g('a'), i)),
       s('nc', fadd(g('c'), load64f(at(g('lit'), load8(mem(g('pos'))), 3)))),
       update(one),
-      s('r', zero),
-      whileDo(lt(r, g('nr')),
+      ...(count < 0 ? [s('r', zero), whileDo(lt(r, g('nr')),
         s('d', load32(at(g('reps'), r, 2))),
         s('end', load32(at(g('repEnds'), r, 2))),
-        iff(le(end, g('pos')), seq(
-          iff(lt(g('pos'), g('d')), seq(inc('r'), br(2))),
-          iff(eq(load8(mem(g('pos'))), load8(mem(sub(g('pos'), g('d'))))), [], seq(inc('r'), br(2))),
-          s('end', add(g('pos'), one)),
-          whileDo(le(add(end, C(16)), g('b')),
-            iff(equal128(load128(mem(end)), load128(mem(sub(end, g('d'))))), inc('end', C(16)), br(2))),
-          whileDo(lt(end, g('b')),
-            iff(eq(load8(mem(end)), load8(mem(sub(end, g('d'))))), inc('end'), br(2))),
-          store32(at(g('repEnds'), r, 2), end),
-        )),
-        s('L', min(sub(end, g('pos')), C(MAXLEN))),
-        iff(ge(g('L'), three), seq(
-          s('dc', price(g('d'))), match(g('L')),
-          iff(lt(g('L'), C(REP_LONG)), seq(
-            s('top', min(sub(g('L'), one), C(REP_SHORT))), s('l', three),
-            whileDo(le(l, g('top')), match(l), inc('l')),
-          )),
-        )),
+        repeat(g('d'), end, value => store32(at(g('repEnds'), r, 2), value), distancePrice(g('d'))),
         inc('r'),
-      ),
+      )] : slots.map(j => repeat(g(`d${j}`), g(`e${j}`), value => s(`e${j}`, value), g(`c${j}`)))),
       s('dc', infinity),
       s('k0', load32(at(g('starts'), g('pos'), 2))),
       s('k', sub(load32(at(g('starts'), g('pos'), 2), 4), one)),
@@ -98,7 +114,10 @@ const parse = fn('parse', {
             s('mask', mask64x2(g('better'))),
             iff(g('mask'), seq(
               store128(g('ca'), select128(g('next'), g('old'), g('better'))),
-              record(0, sub(l, one)), record(1, l),
+              iff(eq(g('mask'), three), seq(
+                store32(at(g('cl'), pair, 1), or(shl(l, C(16)), sub(l, one))),
+                store32(at(g('cd'), pair, 1), or(shl(g('d'), C(16)), g('d'))),
+              ), seq(record(0, sub(l, one)), record(1, l))),
             )),
             s('l', sub(l, C(2))),
           )),
@@ -119,15 +138,19 @@ type ParseFn = (a: number, b: number, nr: number, data: number, starts: number, 
 
 const costAt = 0, litAt = (COST_MASK + 1) * 8, lenAt = litAt + 286 * 8,
   distAt = lenAt + (MAXLEN + 1) * 8, codesAt = distAt + 30 * 8;
-let run: ParseFn | undefined;
+const runs = new Map<number, ParseFn>();
 
 export function parseChoicesWasm(data: Uint8Array, a: number, b: number, M: Matches, model: Model, codes: Uint8Array) {
+  const nr = M.reps?.length ?? 0;
+  const count = nr <= 4 ? nr : -1;
+  let run = runs.get(count);
   if (!run) {
-    const mod = new WebAssembly.Module(assemble([parse]));
+    const mod = new WebAssembly.Module(assemble([makeParse(count)]));
     const { exports } = new WebAssembly.Instance(mod, { env: { memory: workspace.memory } });
-    run = exports.parse as ParseFn;
+    run = exports[`parse${count}`] as ParseFn;
+    runs.set(count, run);
   }
-  const n = data.length, m = M.mLen.length, nr = M.reps?.length ?? 0;
+  const n = data.length, m = M.mLen.length;
   const borrowed = workspace.owner === M.mStart ? workspace.matches : undefined;
   const fixed = aligned(codesAt + codes.length);
   const dataAt = borrowed?.data ?? fixed;

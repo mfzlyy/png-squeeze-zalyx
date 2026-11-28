@@ -1,5 +1,6 @@
 import { deflateRawSync } from 'node:zlib';
 import { paletteParser } from './src/wasm-palette.ts';
+import { paletteMatchTree } from './src/wasm-palette-matches.ts';
 
 const lengthBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const lengthExtra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
@@ -27,12 +28,13 @@ function scratch(name, Type, size) {
   return workspace[name];
 }
 
-function matchTable(data, pitch, channels, deep) {
+function matchTable(data, pitch, channels, deep, useWasm) {
   const n = data.length;
+  const wasm = useWasm ? paletteMatchTree(data, distanceCode) : null;
   const words = scratch('words', Uint32Array, n + 3);
-  const run = scratch('run', Uint16Array, n + 1);
-  const cyclic = scratch('cyclic', Uint16Array, n + 1);
-  const children = scratch('children', Int32Array, 65536);
+  const run = wasm?.run ?? scratch('run', Uint16Array, n + 1);
+  const cyclic = wasm?.cyclic ?? scratch('cyclic', Uint16Array, n + 1);
+  const children = wasm?.children ?? scratch('children', Int32Array, 65536);
   const heads = new Int32Array(1 << 17).fill(-1);
   const shortHeads = deep ? new Int32Array(1 << 16).fill(-1) : null;
   const shortLinks = deep ? new Int32Array(32768) : null;
@@ -40,7 +42,7 @@ function matchTable(data, pitch, channels, deep) {
   const phraseHeads = deep ? new Int32Array(1 << 17).fill(-1) : null;
   const offsets = scratch('offsets', Uint32Array, n + 1);
   const pages = workspace.matchPages ??= [];
-  const alternatives = new Uint32Array(180);
+  const alternatives = wasm?.alternatives ?? new Uint32Array(180);
   let used = 0;
   let extraVisits = 64 * n;
   words[n] = run[n] = cyclic[n] = 0;
@@ -89,13 +91,16 @@ function matchTable(data, pitch, channels, deep) {
       phrase = phraseHeads[hash];
       phraseHeads[hash] = p;
     }
+    let count;
+    if (wasm) count = wasm.search(p, q, low, max, same, channels, deep);
+    else {
     const slot = (p & 32767) * 2;
     let less = slot;
     let more = slot + 1;
     let lessPrefix = 0;
     let morePrefix = 0;
     let inherited = false;
-    let count = 0;
+    count = 0;
     let longest = 2;
     let flexible = 0;
     let lastCode = -1;
@@ -144,6 +149,7 @@ function matchTable(data, pitch, channels, deep) {
       }
     }
     if (!inherited) children[less] = children[more] = -1;
+    }
     if (shortHeads) {
       const hash = Math.imul(triple, 0xc2b2ae35) >>> 16;
       let prev = shortHeads[hash];
@@ -223,7 +229,7 @@ function matchTable(data, pitch, channels, deep) {
         bestLength = l;
       }
     }
-    longest = 2;
+    let longest = 2;
     for (let k = 0; k < count; k++) {
       const match = alternatives[k];
       const length = match >>> 16;
@@ -776,7 +782,7 @@ function greedy(data, { offsets, pages }) {
 }
 
 export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep = rounds >= 3, useWasm = true) {
-  const matches = matchTable(data, pitch, channels, deep);
+  const matches = matchTable(data, pitch, channels, deep, useWasm);
   const initial = greedy(data, matches);
   let blocks = split(initial);
   let best = pack(data, initial, blocks);

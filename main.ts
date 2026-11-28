@@ -27,7 +27,7 @@ function zlibOf(data: Uint8Array, level: number, strategy = constants.Z_DEFAULT_
   return new Uint8Array(z.buffer, z.byteOffset, z.length);
 }
 
-type Cand = { form: Form; choice: Choice | 'mixed'; data: Uint8Array; z: Uint8Array; bytes: number; slot: number };
+type Cand = { form: Form; choice: Choice | 'mixed'; data: Uint8Array; z: Uint8Array; bytes: number; slot: number; screenedAtNine?: boolean };
 
 /** How many of zlib's best candidates, and how far behind its best, a light optimal deflate weighs. */
 const FINALISTS = 2;
@@ -35,7 +35,7 @@ const filterBuffers = Array.from({ length: FINALISTS + 1 }, () => new Uint8Array
 const FINAL_SPREAD = 0.005;
 const LIGHT: Options = { depth: 0, nice: 0, passes: 2, blockPasses: 0, maxBlocks: 8, reps: 2, wasm: WASM };
 /** The winner's deflate. */
-const DEFLATE: Options = { depth: 128, nice: 258, passes: 8, blockPasses: 5, maxBlocks: 26, reps: 4, wasm: WASM };
+const DEFLATE: Options = { depth: 128, nice: 258, passes: 7, blockPasses: 4, maxBlocks: 26, reps: 4, wasm: WASM };
 const match = (data: Uint8Array, depth: number, borrow = false) =>
   WASM ? findMatchesWasm(data, depth, borrow) : findMatchesBT(data, depth, DEFLATE.nice);
 
@@ -75,7 +75,10 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
       const size = height * (width * form.bpp + 1);
       if (filterBuffers[slot].length < size) filterBuffers[slot] = new Uint8Array(size);
       const data = filtered(form, width, height, choice, filterBuffers[slot]);
-      const z = zlibOf(data, SCREEN_LEVEL);
+      const probe = data.subarray(0, (width * form.bpp + 1) * 64);
+      const screen = choice === 0 && zlibOf(probe, 2).length * 8 > probe.length ? 3 :
+        cands[0]?.bytes * 9 > size ? 5 : SCREEN_LEVEL;
+      const z = zlibOf(data, screen);
       const bytes = z.length + chunkCost(form);
       if (VERBOSE) console.error(`  ${form.name} ${choice}: ${bytes}`);
       cands.push({ form, choice, data, z, bytes, slot });
@@ -89,7 +92,16 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
   const finalists = cands.filter((c, i) => i === 0 || !dense && c.bytes <= cands[0].bytes * (1 + FINAL_SPREAD));
   let b = finalists[0];
   let M = null;
-  if (finalists.length > 1) {
+  if (finalists.length > 1 && finalists.every(c => c.form === b.form)) {
+    let bestNine = Infinity;
+    for (const c of finalists) {
+      const z = zlibOf(c.data, 9);
+      c.screenedAtNine = true;
+      if (z.length < c.z.length) c.z = z;
+      const bytes = z.length + chunkCost(c.form);
+      if (bytes < bestNine) { bestNine = bytes; b = c; }
+    }
+  } else if (finalists.length > 1) {
     let bestLight = Infinity;
     for (const c of finalists) {
       const m = match(c.data, DEFLATE.depth);
@@ -123,8 +135,9 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
       if (!alt || bytes < alt.bytes) alt = { form: b.form, choice: 'mixed', data, z, bytes, slot: -1 };
     }
     if (alt && alt.bytes * 100 <= b.bytes * 101) {
-      const original = zlibOf(b.data, 9);
+      const original = b.screenedAtNine ? b.z : zlibOf(b.data, 9);
       const alternate = zlibOf(alt.data, 9);
+      b.screenedAtNine = alt.screenedAtNine = true;
       if (original.length < b.z.length) b.z = original;
       if (alternate.length < alt.z.length) alt.z = alternate;
       if (VERBOSE) console.error(`  extra comparison: ${b.z.length} / ${alt.z.length}`);
@@ -139,14 +152,18 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     const slot = filterBuffers.findIndex((_, i) => i !== b.slot);
     if (filterBuffers[slot].length < b.data.length) filterBuffers[slot] = new Uint8Array(b.data.length);
     const data = refineFilterBoundaries(b.form, width, height, b.data, filterBuffers[slot]);
-    const z = zlibOf(data, 9);
-    if (VERBOSE) console.error(`  boundary comparison: ${b.z.length} / ${z.length}`);
-    if (z.length < Math.min(b.z.length, zlibOf(b.data, 9).length)) {
-      b = { form: b.form, choice: b.choice, data, z, bytes: z.length + chunkCost(b.form), slot };
-      M = null;
+    if (Buffer.compare(data, b.data) !== 0) {
+      const z = zlibOf(data, 9);
+      if (VERBOSE) console.error(`  boundary comparison: ${b.z.length} / ${z.length}`);
+      if (z.length < b.z.length && (b.screenedAtNine || z.length < zlibOf(b.data, 9).length)) {
+        b = { form: b.form, choice: b.choice, data, z, bytes: z.length + chunkCost(b.form), slot };
+        M = null;
+      }
     }
   }
-  const options = dense ? { ...DEFLATE, depth: 72, passes: 5, blockPasses: 3 } : DEFLATE;
+  const extraDensePass = b.form.colourType === 0 || b.form.colourType === 2 && b.bytes * 8 <= b.data.length;
+  const options = dense ? { ...DEFLATE, depth: 72, passes: extraDensePass ? 4 : 3, blockPasses: extraDensePass ? 3 : 2, reps: 2 } :
+    b.form.colourType === 0 ? { ...DEFLATE, passes: 8, blockPasses: 5 } : DEFLATE;
   const z = deflateOptimal(b.data, options, M ?? match(b.data, options.depth, true));
   if (VERBOSE) console.error(`  opt ${b.form.name} ${b.choice}: ${z.length + chunkCost(b.form)}`);
   if (roundTrips(z, b.data)) {

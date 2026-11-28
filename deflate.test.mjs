@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { deflateSync, inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
-import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
+import { deflateOptimal, findMatchesBT, huffLengths } from './src/deflate.ts';
 import { findMatchesWasm } from './src/wasm-matches.ts';
 import { filtered, mixBands, refineFilterBoundaries } from './src/filters.ts';
 import { ihdr, pngFile, readPng } from './src/png.ts';
@@ -72,6 +72,21 @@ test('WebAssembly palette parser preserves optimizations and exact repeat passes
     assert.deepEqual(stream, optimizeDeflate(raw, 301, 3, 1, true, false));
     assert.deepEqual(inflateSync(stream), raw);
   }
+});
+
+test('WebAssembly palette match search preserves output across a full window and multiple channels', () => {
+  const repeated = noise(769);
+  const raw = Buffer.concat([Buffer.alloc(300, 117), ...Array(44).fill(repeated), noise(1200)]);
+  for (const [pitch, channels, deep] of [[769, 1, true], [769, 3, false], [257, 4, true]]) {
+    const encoded = optimizeDeflate(raw, pitch, 3, channels, deep);
+    assert.deepEqual(encoded, optimizeDeflate(raw, pitch, 3, channels, deep, false));
+    assert.deepEqual(inflateSync(encoded), raw);
+  }
+});
+
+test('packed Huffman ordering preserves weight and symbol ties', () => {
+  const weights = Array.from({ length: 286 }, (_, i) => i % 17 ? ((i * 7) % 59) * 2 + 1 : 0);
+  assert.deepEqual(huffLengths(weights, 15), huffLengths(weights.map(w => w / 2), 15));
 });
 
 test('filter screening overwrites scratch left by the previous candidate', () => {
