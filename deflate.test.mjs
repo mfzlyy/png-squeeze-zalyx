@@ -42,7 +42,7 @@ test('preserves multichannel periods interrupted by row boundaries', () => {
       raw[p + 2] = 115;
     }
   }
-  const compressed = optimizeDeflate(raw, pitch, 2, 3);
+  const compressed = optimizeDeflate(raw, pitch, 3, 3);
   assert.deepEqual(inflateSync(compressed), raw);
-  assert.deepEqual(optimizeDeflate(raw, pitch, 2, 3), compressed);
+  assert.deepEqual(optimizeDeflate(raw, pitch, 3, 3), compressed);
 });

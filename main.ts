@@ -106,9 +106,24 @@ function* colorForms(rgba, width) {
       }
       byNeighbors.push(unplaced.splice(selected, 1)[0]);
     }
+    const byClusters = [...byNeighbors];
+    for (let round = 0; round < 3; round++) {
+      for (let a = 0; a < n; a++) {
+        for (let b = a + 1; b < n && alphaFirst(byClusters[a], byClusters[b]) === 0; b++) {
+          let gain = 0;
+          for (let c = 0; c < n; c++) {
+            if (c === a || c === b) continue;
+            gain += (Math.abs(a - c) - Math.abs(b - c)) *
+              (adjacency[byClusters[a].id * n + byClusters[c].id] -
+                adjacency[byClusters[b].id * n + byClusters[c].id]);
+          }
+          if (gain > 0) [byClusters[a], byClusters[b]] = [byClusters[b], byClusters[a]];
+        }
+      }
+    }
 
     const seenOrders = new Set();
-    for (const entries of [byCount, byLuma, byNeighbors]) {
+    for (const entries of [byCount, byLuma, byNeighbors, byClusters]) {
       const order = entries.map((c) => c.id).join();
       if (seenOrders.has(order)) continue;
       seenOrders.add(order);
@@ -359,6 +374,19 @@ function withOpaqueAlpha(raw, width, height, channels) {
   return enlarged;
 }
 
+function sampleRatio({ raw, form }, width, height) {
+  const pitch = width * form.bpp + 1;
+  let optimal = 0;
+  let standard = 0;
+  for (let band = 1; band <= 2; band++) {
+    const start = Math.floor((height - 6) * band / 3);
+    const sample = raw.subarray(start * pitch, (start + 6) * pitch);
+    optimal += optimizeDeflate(sample, pitch, 1, form.bpp).length;
+    standard += deflateSync(sample, { level: 9, memLevel: 9 }).length;
+  }
+  return optimal / standard;
+}
+
 function squeeze({ width, height, rgba }) {
   const screened = [];
   let unfilteredPalette;
@@ -410,14 +438,19 @@ function squeeze({ width, height, rgba }) {
   }
   screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
   const zlibSize = winner.stream.length + winner.extra;
-  const finalists = screened.slice(0, 2).filter((candidate, index) =>
-    !index || candidate.stream.length + candidate.extra <= zlibSize * 1.045);
+  const finalists = screened
+    .filter((candidate) => candidate.stream.length + candidate.extra <= zlibSize * 1.055)
+    .slice(0, 3)
+    .map((candidate) => ({
+      candidate, estimate: candidate.stream.length * (0.65 + 0.35 * sampleRatio(candidate, width, height)) + candidate.extra,
+    }))
+    .sort((a, b) => a.estimate - b.estimate).slice(0, 2).map(({ candidate }) => candidate);
   if (unfilteredPalette && winner.form.type === 3 && !finalists.includes(unfilteredPalette)) {
     finalists.push(unfilteredPalette);
   }
   for (const [index, candidate] of finalists.entries()) {
     const pitch = width * candidate.form.bpp + 1;
-    const rounds = index === 0 || candidate === unfilteredPalette ? 2 : 1;
+    const rounds = index === 0 ? 3 : candidate === unfilteredPalette ? 2 : 1;
     const optimized = optimizeDeflate(candidate.raw, pitch, rounds, candidate.form.bpp);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
