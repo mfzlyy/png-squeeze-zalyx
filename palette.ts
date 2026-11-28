@@ -284,7 +284,7 @@ export function squeezePalette(width, height, rgba) {
     const { raw } = candidate;
     const bytes = candidate.stream.length;
     const expensive = bytes * 5 >= width * height;
-    const rounds = index === 0 && !expensive ? 3 : 1;
+    const rounds = index === 0 && !expensive ? 2 : 1;
     const optimized = optimizeDeflate(raw, pitch, rounds, candidate.form.bpp, index === 0);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;

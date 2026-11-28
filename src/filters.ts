@@ -2,7 +2,7 @@
 import { deflateSync } from 'node:zlib';
 import { filterRow, type Form } from './forms.ts';
 
-export type Choice = number | 'minsum' | 'entropy' | 'brute';
+export type Choice = number | 'minsum' | 'entropy' | 'brute' | 'band';
 
 const LOG2 = new Float64Array(65536);
 for (let i = 1; i < LOG2.length; i++) LOG2[i] = i * Math.log2(i);
@@ -22,11 +22,38 @@ function entropyOf(row: Uint8Array, start: number, hist: Uint32Array): number {
   return e;
 }
 
+function filterBands(form: Form, stride: number, height: number, raw: Uint8Array, context: number): Uint8Array {
+  const pitch = stride + 1;
+  const bandRows = 16;
+  const { samples, bpp } = form;
+  const scratch = new Uint8Array(bandRows * pitch);
+  for (let y = 0; y < height; y += bandRows) {
+    const end = Math.min(height, y + bandRows);
+    const band = scratch.subarray(0, (end - y) * pitch);
+    const at = y * pitch;
+    const dictionary = raw.subarray(Math.max(0, at - context), at);
+    let min = Infinity;
+    for (let f = 0; f < 5; f++) {
+      for (let r = y; r < end; r++) {
+        const dst = (r - y) * pitch;
+        band[dst] = f;
+        const row = r * stride;
+        filterRow(f, samples.subarray(row, row + stride), r ? samples.subarray(row - stride, row) : null,
+          bpp, band.subarray(dst + 1, dst + pitch));
+      }
+      const bytes = deflateSync(band, { level: 6, memLevel: 9, dictionary }).length;
+      if (bytes < min) { min = bytes; raw.set(band, at); }
+    }
+  }
+  return raw;
+}
+
 /** The filtered image (each row behind its filter byte) for one choice. */
 export function filtered(form: Form, width: number, height: number, choice: Choice, scratch: Uint8Array, context = 32768, level = 3): Uint8Array {
   const bpp = form.bpp;
   const stride = width * bpp;
   const raw = scratch.subarray(0, height * (stride + 1));
+  if (choice === 'band') return filterBands(form, stride, height, raw, context);
   const s = form.samples;
   const trial = Array.from({ length: 5 }, (_, t) => {
     const r = new Uint8Array(stride + 1);

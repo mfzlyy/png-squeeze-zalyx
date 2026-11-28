@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
 import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
 import { filtered } from './src/filters.ts';
-import { readPng } from './src/png.ts';
+import { ihdr, pngFile, readPng } from './src/png.ts';
 import { squeezePalette } from './palette.ts';
 
 const { optimizeDeflate } = deflate;
@@ -35,6 +35,11 @@ test('binary-tree working buffers preserve the full match window and can be reus
   const small = raw.subarray(27, 435);
   assert.deepEqual(inflateSync(compress(small)), Buffer.from(small));
   assert.deepEqual(compress(raw), stream);
+  const workspace = { start: new Int32Array(0), len: new Uint16Array(0), dist: new Uint16Array(0) };
+  for (const data of [raw, small, raw]) {
+    const cached = findMatchesBT(data, options.depth, options.nice, workspace);
+    assert.deepEqual(deflateOptimal(data, options, cached), compress(data));
+  }
 });
 
 test('filter screening overwrites scratch left by the previous candidate', () => {
@@ -46,6 +51,22 @@ test('filter screening overwrites scratch left by the previous candidate', () =>
     assert.deepEqual(reused, clean);
     assert.equal(scratch[396], 255);
   }
+});
+
+test('band filtering preserves RGB samples across bands and a partial final band', () => {
+  const width = 96, height = 37, size = height * (3 * width + 1);
+  const palette = noise(3 * width);
+  const samples = Uint8Array.from({ length: width * height * 3 }, (_, i) =>
+    i < 16 * width * 3 ? palette[i % palette.length] : (i % (width * 3)) >>> 2);
+  const form = { bpp: 3, colourType: 2, samples };
+  const scratch = new Uint8Array(size + 1).fill(255);
+  const raw = filtered(form, width, height, 'band', scratch);
+  const chunks = [['IHDR', ihdr(width, height, 2)], ['IDAT', deflateSync(raw)], ['IEND', new Uint8Array(0)]];
+  const expected = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+    i % 4 === 3 ? 255 : samples[i - (i >>> 2)]);
+  assert.deepEqual(readPng(pngFile(chunks)).rgba, expected);
+  assert.deepEqual(raw, filtered(form, width, height, 'band', new Uint8Array(size)));
+  assert.equal(scratch[size], 255);
 });
 
 test('palette ordering preserves RGB values of fully transparent pixels', () => {

@@ -39,6 +39,8 @@ for (let c = 0; c < 30; c++) {
 // ---------------------------------------------------------------------------------------------- match finding
 
 export type Matches = { mStart: Int32Array; mLen: Uint16Array; mDist: Uint16Array; reps?: number[] };
+/** Match arrays backed by a workspace are valid until its next use. */
+export type MatchWorkspace = { start: Int32Array; len: Uint16Array; dist: Uint16Array };
 /** The longest prefix of a popular distance's run tried at every length. */
 const REP_SHORT = 12;
 /** A popular distance's run this long is tried at its full length alone. */
@@ -119,7 +121,7 @@ let btRuns = new Uint16Array(0);
  * root, so walking down from the root meets ever longer matches. Each position's list holds the matches of strictly
  * increasing length found on the way (each at the first, most recent, node reaching that length).
  */
-export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): Matches {
+export function findMatchesBT(data: Uint8Array, depth: number, _nice: number, workspace?: MatchWorkspace): Matches {
   // The tree splices a node out only where two strings agree on the longest length a match can have, so its order
   // stays exact and every length it reports is real: a shorter `nice` would break that, so it is fixed at MAXLEN.
   const nice = MAXLEN;
@@ -127,10 +129,11 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): M
   const HBITS = 17;
   const head = new Int32Array(1 << HBITS).fill(-1);
   const child = new Int32Array(2 * Math.min(n, BT_MASK + 1));
-  const mStart = new Int32Array(n + 1);
+  const mStart = workspace && workspace.start.length > n ? workspace.start.subarray(0, n + 1) : new Int32Array(n + 1);
   let cap = Math.max(1024, n >>> 1);
-  let mLen = new Uint16Array(cap);
-  let mDist = new Uint16Array(cap);
+  if (workspace && workspace.len.length >= cap) cap = workspace.len.length;
+  let mLen = workspace && workspace.len.length === cap ? workspace.len : new Uint16Array(cap);
+  let mDist = workspace && workspace.dist.length === cap ? workspace.dist : new Uint16Array(cap);
   let k = 0;
   // trees by 4-byte prefix; a 3-byte table gives the nearest length-3 match
   const words = new DataView(data.buffer, data.byteOffset, n);
@@ -246,6 +249,11 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): M
     i++;
   }
   mStart[n] = k;
+  if (workspace) {
+    if (workspace.start.length <= n) workspace.start = mStart;
+    workspace.len = mLen;
+    workspace.dist = mDist;
+  }
   return { mStart, mLen: mLen.subarray(0, k), mDist: mDist.subarray(0, k) };
 }
 
