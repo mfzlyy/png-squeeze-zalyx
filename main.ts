@@ -459,15 +459,21 @@ function squeeze({ width, height, rgba }, budget) {
       .sort((a, b) => a.bytes - b.bytes);
     if (probes && (sparse || limited || probes[0].bytes * 4 >= 36 * pitch)) {
       const trials = probes.slice(0, 2).map(({ raw }) => raw);
+      let mixed;
       if (form.bpp > 1 && probes[0].bytes * 3 < 72 * pitch) {
-        trials.push(mixRows(probes.slice(0, 5).map(({ raw }) => raw), pitch, height, 24));
+        mixed = mixRows(filters, pitch, height, 24);
+        trials.push(mixed);
       }
       for (const raw of trials) {
-        const stream = deflateSync(raw, { level: 4, memLevel: 8 });
-        screened.push({ form, raw, stream, extra, nativeOnly: true });
+        const stream = deflateSync(raw, { level: raw === mixed ? 6 : 4, memLevel: 8 });
+        const nativeOnly = stream.length * 56 >= raw.length || raw.length > budget.sparseBytes;
+        screened.push({ form, raw, stream, extra, nativeOnly });
       }
       screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
       if (screened.length > 5) screened.length = 5;
+      if (screened.some((candidate) => candidate.form === form && !candidate.nativeOnly)) {
+        budget.sparseBytes -= form.data.length;
+      }
       continue;
     }
     if (fullColor) budget.fullColorBytes -= form.data.length;
@@ -556,7 +562,7 @@ function squeeze({ width, height, rgba }, budget) {
 
 const input = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const output = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const budget = { fullColorBytes: 13_000_000, highEntropyInputs: 1 };
+const budget = { fullColorBytes: 13_000_000, highEntropyInputs: 1, sparseBytes: 4_000_000 };
 for (const id of readdirSync(input).sort()) {
   const image = readScreenshot(readFileSync(join(input, id, 'image.png')));
   mkdirSync(join(output, id), { recursive: true });
