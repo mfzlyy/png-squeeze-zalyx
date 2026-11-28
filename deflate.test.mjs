@@ -101,6 +101,19 @@ test('band filtering preserves RGB samples across bands and a partial final band
   assert.equal(scratch[size], 255);
 });
 
+test('alternate band sizes preserve transparent colours and a partial band', () => {
+  const width = 31, height = 35, pitch = 4 * width + 1;
+  const row = noise(4 * width);
+  row[3] = 0;
+  const samples = Buffer.concat(Array.from({ length: height }, (_, y) => y < 20 ? row : noise(4 * width + y).subarray(y)));
+  const form = { bpp: 4, colourType: 6, samples };
+  for (const choice of ['band8', 'band32']) {
+    const raw = filtered(form, width, height, choice, new Uint8Array(height * pitch));
+    const png = pngFile([['IHDR', ihdr(width, height, 6)], ['IDAT', deflateSync(raw)], ['IEND', new Uint8Array(0)]]);
+    assert.deepEqual(Buffer.from(readPng(png).rgba), samples);
+  }
+});
+
 test('palette ordering preserves RGB values of fully transparent pixels', () => {
   const width = 48;
   const height = 32;

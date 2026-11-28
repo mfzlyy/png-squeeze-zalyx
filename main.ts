@@ -106,6 +106,25 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     const z9 = zlibOf(b.data, 9);
     if (z9.length < b.z.length) b.z = z9;
   }
+  if ((b.form.colourType === 2 || b.form.colourType === 6) && b.bytes * 24 <= b.data.length) {
+    const choices: Choice[] = b.form.colourType === 2 ? ['band8', 'band32'] : ['band'];
+    const slots = filterBuffers.map((_, i) => i).filter((i) => i !== b.slot);
+    let alt: Cand | undefined;
+    for (const choice of choices) {
+      const slot = slots.find((i) => i !== alt?.slot)!;
+      if (filterBuffers[slot].length < b.data.length) filterBuffers[slot] = new Uint8Array(b.data.length);
+      const data = filtered(b.form, width, height, choice, filterBuffers[slot]);
+      const z = zlibOf(data, SCREEN_LEVEL);
+      const bytes = z.length + chunkCost(b.form);
+      if (VERBOSE) console.error(`  extra ${b.form.name} ${choice}: ${bytes}`);
+      if (!alt || bytes < alt.bytes) alt = { form: b.form, choice, data, z, bytes, slot };
+    }
+    if (alt && alt.bytes * 100 <= b.bytes * 101) {
+      const stream = deflateOptimal(alt.data, options, match(alt.data, options.depth, true));
+      if (stream.length < alt.z.length && roundTrips(stream, alt.data)) alt.z = stream;
+      if (alt.z.length < b.z.length) b = alt;
+    }
+  }
   const chunks: Array<[string, Uint8Array]> = [['IHDR', ihdr(width, height, b.form.colourType)]];
   if (b.form.plte) chunks.push(['PLTE', b.form.plte]);
   if (b.form.trns) chunks.push(['tRNS', b.form.trns]);

@@ -2,7 +2,7 @@
 import { deflateSync } from 'node:zlib';
 import { filterRow, type Form } from './forms.ts';
 
-export type Choice = number | 'minsum' | 'entropy' | 'brute' | 'band';
+export type Choice = number | 'minsum' | 'entropy' | 'brute' | 'band' | 'band8' | 'band32';
 
 const LOG2 = new Float64Array(65536);
 for (let i = 1; i < LOG2.length; i++) LOG2[i] = i * Math.log2(i);
@@ -22,8 +22,8 @@ function entropyOf(row: Uint8Array, start: number, hist: Uint32Array): number {
   return e;
 }
 
-function filterBands(form: Form, stride: number, height: number, raw: Uint8Array, context: number): Uint8Array {
-  const pitch = stride + 1, bandRows = 16;
+function filterBands(form: Form, stride: number, height: number, raw: Uint8Array, context: number, bandRows: number): Uint8Array {
+  const pitch = stride + 1;
   const { samples, bpp } = form;
   const scratch = new Uint8Array(bandRows * pitch);
   for (let y = 0; y < height; y += bandRows) {
@@ -52,7 +52,9 @@ export function filtered(form: Form, width: number, height: number, choice: Choi
   const bpp = form.bpp;
   const stride = width * bpp;
   const raw = scratch.subarray(0, height * (stride + 1));
-  if (choice === 'band') return filterBands(form, stride, height, raw, context);
+  if (choice === 'band' || choice === 'band8' || choice === 'band32') {
+    return filterBands(form, stride, height, raw, context, choice === 'band8' ? 8 : choice === 'band32' ? 32 : 16);
+  }
   const s = form.samples;
   const trial = Array.from({ length: 5 }, (_, t) => {
     const r = new Uint8Array(stride + 1);
