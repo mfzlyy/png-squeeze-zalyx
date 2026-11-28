@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inflateSync } from 'node:zlib';
-import { optimizeDeflate } from './deflate.mjs';
+import * as deflate from './deflate.mjs';
+
+const { optimizeDeflate } = deflate;
 
 function noise(length) {
   const bytes = Buffer.alloc(length);
@@ -45,4 +47,47 @@ test('preserves multichannel periods interrupted by row boundaries', () => {
   const compressed = optimizeDeflate(raw, pitch, 3, 3);
   assert.deepEqual(inflateSync(compressed), raw);
   assert.deepEqual(optimizeDeflate(raw, pitch, 3, 3), compressed);
+});
+
+test('additional refinement retains smaller streams found in earlier passes', () => {
+  const pitch = 257;
+  const raw = Buffer.alloc(pitch * 90);
+  let state = 2;
+  for (let i = 0; i < raw.length; i++) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    const v = state >>> 0;
+    raw[i] = v % 16 < 3 ? (raw[i - pitch] ?? 0)
+      : v % 16 < 12 ? (raw[i - 7] ?? 0) : v % (7 + Math.floor(i / pitch) % 27);
+  }
+  const three = optimizeDeflate(raw, pitch, 3, 1, true);
+  const four = optimizeDeflate(raw, pitch, 4, 1, true);
+  assert.deepEqual(inflateSync(four), raw);
+  assert.ok(four.length <= three.length, `four passes: ${four.length}; three passes: ${three.length}`);
+});
+
+test('band comparison can prefer different filter candidates in different regions', () => {
+  const pitch = 65;
+  const band = 12;
+  const flat = Buffer.alloc(pitch * band, 17);
+  const uneven = noise(flat.length);
+  const first = Buffer.concat([flat, uneven]);
+  const second = Buffer.concat([uneven, flat]);
+  assert.equal(typeof deflate.mixDeflateBands, 'function');
+  assert.deepEqual(deflate.mixDeflateBands([first, second], pitch, 1, band), Buffer.concat([flat, flat]));
+});
+
+test('refines Huffman block boundaries when symbol distributions change off the split grid', () => {
+  const raw = Buffer.alloc(12419);
+  let state = 2;
+  for (let i = 0; i < raw.length; i++) {
+    state ^= state << 13;
+    state ^= state >>> 17;
+    state ^= state << 5;
+    raw[i] = (state >>> 0) % 27 + Math.floor(i / 2389) * 38;
+  }
+  const result = optimizeDeflate(raw, 0, 2);
+  assert.deepEqual(inflateSync(result), raw);
+  assert.ok(result.length <= 7823, `compressed to ${result.length} bytes`);
 });
