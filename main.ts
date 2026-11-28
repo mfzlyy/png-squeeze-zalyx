@@ -35,7 +35,7 @@ const filterBuffers = Array.from({ length: FINALISTS + 1 }, () => new Uint8Array
 const FINAL_SPREAD = 0.005;
 const LIGHT: Options = { depth: 0, nice: 0, passes: 2, blockPasses: 0, maxBlocks: 8, reps: 2, wasm: WASM };
 /** The winner's deflate. */
-const DEFLATE: Options = { depth: 128, nice: 258, passes: 6, blockPasses: 3, maxBlocks: 26, reps: 4, wasm: WASM };
+const DEFLATE: Options = { depth: 128, nice: 258, passes: 8, blockPasses: 5, maxBlocks: 26, reps: 4, wasm: WASM };
 const match = (data: Uint8Array, depth: number, borrow = false) =>
   WASM ? findMatchesWasm(data, depth, borrow) : findMatchesBT(data, depth, DEFLATE.nice);
 
@@ -58,8 +58,8 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     const choices: Choice[] = form.colourType === 3 && form.name !== 'pal-count'
       ? [0, 2, 'minsum', 'brute']
       : form.colourType === 3 ? [0] : form.colourType === 2
-        ? [0, 'minsum', 'band', 'entropy', 'brute'] : form.colourType === 0
-          ? [0, 'minsum', 'entropy', 'brute', 'band4'] : [0, 'minsum', 'entropy', 'brute'];
+        ? [0, 'minsum', 'band', 'entropy', 'brute', 'band8'] : form.colourType === 0
+          ? [0, 'minsum', 'entropy', 'brute', 'band4', 'band8'] : [0, 'minsum', 'entropy', 'brute'];
     let bandTried = false;
     for (const choice of choices) {
       if (choice === 'band') {
@@ -68,6 +68,8 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
       }
       if (choice === 'brute' && bandTried) continue;
       if (choice === 'band4' && (cands[0].form !== form || cands[0].bytes * 4 > cands[0].data.length)) continue;
+      if (choice === 'band8' && (bandTried || cands[0].form !== form ||
+          cands[0].bytes * 6 > cands[0].data.length)) continue;
       if (choice === 'entropy' && cands[0]?.choice === 'band' && cands[0].bytes < cands[1].bytes * 0.98) continue;
       const slot = filterBuffers.findIndex((_, i) => !cands.some((c) => c.slot === i));
       const size = height * (width * form.bpp + 1);
@@ -132,7 +134,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
       }
     }
   }
-  const options = dense ? { ...DEFLATE, depth: 72, passes: 4, blockPasses: 2 } : DEFLATE;
+  const options = dense ? { ...DEFLATE, depth: 72, passes: 5, blockPasses: 3 } : DEFLATE;
   const z = deflateOptimal(b.data, options, M ?? match(b.data, options.depth, true));
   if (VERBOSE) console.error(`  opt ${b.form.name} ${b.choice}: ${z.length + chunkCost(b.form)}`);
   if (roundTrips(z, b.data)) {
