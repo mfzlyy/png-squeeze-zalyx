@@ -38,19 +38,19 @@ for (let c = 0; c < 30; c++) {
 
 export type Matches = { mStart: Int32Array; mLen: Uint16Array; mDist: Uint16Array; reps?: Rep[] };
 /** A popular distance and, at each position, how many bytes match at that distance (capped at 65535). */
-type Rep = { d: number; run: Uint16Array };
+type Rep = { d: number; run: Uint16Array; start: number };
 /** The longest prefix of a popular distance's run tried at every length. */
 const REP_SHORT = 12;
 /** A popular distance's run this long is tried at its full length alone. */
 const REP_LONG = 64;
 
-function repOf(data: Uint8Array, d: number): Rep {
-  const n = data.length;
+function repOf(data: Uint8Array, d: number, start = 0, end = data.length): Rep {
+  const n = end - start;
   const run = new Uint16Array(n + 1);
-  for (let i = n - 1; i >= d; i--) {
-    if (data[i] === data[i - d]) { const r = run[i + 1] + 1; run[i] = r > 65535 ? 65535 : r; }
+  for (let i = end - 1, j = n - 1; i >= Math.max(start, d); i--, j--) {
+    if (data[i] === data[i - d]) { const r = run[j + 1] + 1; run[j] = r > 65535 ? 65535 : r; }
   }
-  return { d, run };
+  return { d, run, start };
 }
 
 /** The `k` distances a parse uses most. */
@@ -306,12 +306,12 @@ function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: M
     const lc = c + lit[data[pos]];
     if (lc < cost[i + 1]) { cost[i + 1] = lc; chosenLen[i + 1] = 1; }
     const k1 = mStart[pos + 1];
-    let prevL = 2;
+    const k0 = mStart[pos];
     const room = n - i;
     // the popular distances: their whole run, and its short prefixes
     for (let r = 0; r < nr; r++) {
       const rp = reps[r];
-      let L = rp.run[pos];
+      let L = rp.run[pos - rp.start];
       if (L < 3) continue;
       if (L > MAXLEN) L = MAXLEN;
       if (L > room) L = room;
@@ -326,17 +326,16 @@ function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: M
         if (nc < cost[i + l]) { cost[i + l] = nc; chosenLen[i + l] = l; chosenDist[i + l] = d; }
       }
     }
-    for (let k = mStart[pos]; k < k1; k++) {
-      let L = mLen[k];
-      if (L > room) L = room;
-      if (L <= prevL) continue;
-      const d = mDist[k];
-      const dc = c + distC[DIST_CODE[d]];
-      for (let l = prevL + 1; l <= L; l++) {
+    let dc = Infinity, d = 0;
+    for (let k = k1 - 1; k >= k0; k--) {
+      const price = c + distC[DIST_CODE[mDist[k]]];
+      if (price <= dc) { dc = price; d = mDist[k]; }
+      const top = Math.min(room, mLen[k]);
+      const bottom = k === k0 ? 3 : mLen[k - 1] + 1;
+      for (let l = top; l >= bottom; l--) {
         const nc = dc + lenC[l];
         if (nc < cost[i + l]) { cost[i + l] = nc; chosenLen[i + l] = l; chosenDist[i + l] = d; }
       }
-      prevL = L;
     }
   }
   // walk back
@@ -702,9 +701,9 @@ function splitTokens(data: Uint8Array, a: number, p: Parse, maxBlocks: number): 
 const CONVERGED = 0.0005;
 
 /** Tokens between the points a split may fall on. */
-const SPLIT_GRAIN = 256;
+const SPLIT_GRAIN = 112;
 /** Bits a split must save to be made. */
-const SPLIT_GAIN = 64;
+const SPLIT_GAIN = 48;
 
 /** The zlib stream of `data`. */
 export function deflateOptimal(data: Uint8Array, o: Options, M: Matches = findMatches(data, o.depth, o.nice)): Uint8Array {
@@ -722,7 +721,8 @@ export function deflateOptimal(data: Uint8Array, o: Options, M: Matches = findMa
     if (bounds.length > 2 && o.blockPasses > 0) {
       const sub = sliceParse(whole.p, a, b);
       const start = modelOf(statsOf(data, a, sub));
-      const r = refine(data, a, b, M, o.blockPasses, start, buf);
+      const local = o.reps ? popularDistances(sub, o.reps).map(d => M.reps?.find(rep => rep.d === d) ?? repOf(data, d, a, b)) : [];
+      const r = refine(data, a, b, { ...M, reps: local }, o.blockPasses, start, buf);
       p = bitsOfParse(data, a, sub) <= r.bits ? sub : r.p;
     } else p = bounds.length > 2 ? sliceParse(whole.p, a, b) : whole.p;
     writeBlock(w, data, a, p, 0, p.count, j + 2 === bounds.length);

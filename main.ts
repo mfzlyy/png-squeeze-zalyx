@@ -32,7 +32,7 @@ const FINALISTS = 2;
 const FINAL_SPREAD = 0.005;
 const LIGHT: Options = { depth: 0, nice: 0, passes: 2, blockPasses: 0, maxBlocks: 8, reps: 2 }; // parses the heavy matches
 /** The winner's deflate. */
-const DEFLATE: Options = { depth: 128, nice: 258, passes: 4, blockPasses: 2, maxBlocks: 16, reps: 4 };
+const DEFLATE: Options = { depth: 128, nice: 258, passes: 6, blockPasses: 3, maxBlocks: 26, reps: 4 };
 
 /** Whether a zlib stream inflates back to exactly `data`: every stream written is checked before it is used. */
 function roundTrips(z: Uint8Array, data: Uint8Array): boolean {
@@ -80,7 +80,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     }
     M!.reps = undefined; // the winner's popular distances are chosen again at its own count
   }
-  const options = dense ? { ...DEFLATE, depth: 72, passes: 3 } : DEFLATE;
+  const options = dense ? { ...DEFLATE, depth: 72, passes: 4, blockPasses: 2 } : DEFLATE;
   const z = deflateOptimal(b.data, options, M ?? findMatchesBT(b.data, options.depth, options.nice));
   if (VERBOSE) console.error(`  opt ${b.form.name} ${b.choice}: ${z.length + chunkCost(b.form)}`);
   if (roundTrips(z, b.data)) {

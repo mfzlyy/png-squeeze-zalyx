@@ -30,6 +30,17 @@ test('palette ordering preserves RGB values of fully transparent pixels', () => 
   assert.deepEqual(squeezePalette(width, height, rgba), png);
 });
 
+test('optimal Deflate round-trips across blocks with distinct repeated distances', () => {
+  const motifs = [noise(191), noise(427), noise(59)];
+  const raw = Buffer.concat(motifs.flatMap((motif, i) =>
+    Array.from({ length: 120 }, (_, j) => Buffer.concat([motif, Buffer.from([i, j])]))));
+  const options = { depth: 128, nice: 258, passes: 6, blockPasses: 3, maxBlocks: 26, reps: 4 };
+  const compress = () => deflateOptimal(raw, options, findMatchesBT(raw, options.depth, options.nice));
+  const stream = compress();
+  assert.deepEqual(inflateSync(stream), raw);
+  assert.deepEqual(compress(), stream);
+});
+
 function noise(length) {
   const bytes = Buffer.alloc(length);
   let state = 12345;
