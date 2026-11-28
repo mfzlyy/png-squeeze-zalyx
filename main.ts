@@ -96,16 +96,6 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     }
     M!.reps = undefined; // the winner's popular distances are chosen again at its own count
   }
-  const options = dense ? { ...DEFLATE, depth: 72, passes: 4, blockPasses: 2 } : DEFLATE;
-  const z = deflateOptimal(b.data, options, M ?? match(b.data, options.depth, true));
-  if (VERBOSE) console.error(`  opt ${b.form.name} ${b.choice}: ${z.length + chunkCost(b.form)}`);
-  if (roundTrips(z, b.data)) {
-    if (z.length < b.z.length) b.z = z;
-  } else {
-    // never reached on the practice set; a stream that would not decode exactly is replaced by zlib's
-    const z9 = zlibOf(b.data, 9);
-    if (z9.length < b.z.length) b.z = z9;
-  }
   if ((b.form.colourType === 2 || b.form.colourType === 6) && b.bytes * 24 <= b.data.length) {
     const choices: Choice[] = b.form.colourType === 2 ? ['band8', 'band32'] : ['band'];
     const slots = filterBuffers.map((_, i) => i).filter((i) => i !== b.slot);
@@ -120,10 +110,26 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
       if (!alt || bytes < alt.bytes) alt = { form: b.form, choice, data, z, bytes, slot };
     }
     if (alt && alt.bytes * 100 <= b.bytes * 101) {
-      const stream = deflateOptimal(alt.data, options, match(alt.data, options.depth, true));
-      if (stream.length < alt.z.length && roundTrips(stream, alt.data)) alt.z = stream;
-      if (alt.z.length < b.z.length) b = alt;
+      const original = zlibOf(b.data, 9);
+      const alternate = zlibOf(alt.data, 9);
+      if (original.length < b.z.length) b.z = original;
+      if (alternate.length < alt.z.length) alt.z = alternate;
+      if (VERBOSE) console.error(`  extra comparison: ${b.z.length} / ${alt.z.length}`);
+      if (alt.z.length < b.z.length) {
+        b = alt;
+        M = null;
+      }
     }
+  }
+  const options = dense ? { ...DEFLATE, depth: 72, passes: 4, blockPasses: 2 } : DEFLATE;
+  const z = deflateOptimal(b.data, options, M ?? match(b.data, options.depth, true));
+  if (VERBOSE) console.error(`  opt ${b.form.name} ${b.choice}: ${z.length + chunkCost(b.form)}`);
+  if (roundTrips(z, b.data)) {
+    if (z.length < b.z.length) b.z = z;
+  } else {
+    // never reached on the practice set; a stream that would not decode exactly is replaced by zlib's
+    const z9 = zlibOf(b.data, 9);
+    if (z9.length < b.z.length) b.z = z9;
   }
   const chunks: Array<[string, Uint8Array]> = [['IHDR', ihdr(width, height, b.form.colourType)]];
   if (b.form.plte) chunks.push(['PLTE', b.form.plte]);
