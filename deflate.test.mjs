@@ -4,7 +4,7 @@ import { deflateSync, inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
 import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
 import { findMatchesWasm } from './src/wasm-matches.ts';
-import { filtered } from './src/filters.ts';
+import { filtered, mixBands } from './src/filters.ts';
 import { ihdr, pngFile, readPng } from './src/png.ts';
 import { squeezePalette } from './palette.ts';
 
@@ -123,6 +123,28 @@ test('four-row grayscale bands preserve samples across a partial final band', ()
   const expected = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
     i % 4 === 3 ? 255 : samples[i >>> 2]);
   assert.deepEqual(readPng(png).rgba, expected);
+});
+
+test('mixed bands preserve grayscale samples across a partial final band', () => {
+  const width = 37, height = 143, pitch = width + 1;
+  const samples = new Uint8Array(width * height).fill(51);
+  const form = { bpp: 1, colourType: 0, samples };
+  const choices = Array.from({ length: 5 }, (_, filter) =>
+    filtered(form, width, height, filter, new Uint8Array(height * pitch)));
+  const first = choices[0].slice(), second = choices[2].slice();
+  const schedule = noise(height);
+  for (let row = 0; row < height; row++) {
+    const at = row * pitch;
+    (row < 64 ? second : first).set(choices[schedule[row] % 5].subarray(at, at + pitch), at);
+  }
+  const raw = mixBands([first, second], pitch);
+  assert.equal(raw[0], 0);
+  assert.equal(raw[64 * pitch], 2);
+  const png = pngFile([['IHDR', ihdr(width, height, 0)], ['IDAT', deflateSync(raw)], ['IEND', new Uint8Array(0)]]);
+  const expected = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+    i % 4 === 3 ? 255 : samples[i >>> 2]);
+  assert.deepEqual(readPng(png).rgba, expected);
+  assert.deepEqual(mixBands([first, second], pitch), raw);
 });
 
 test('palette ordering preserves RGB values of fully transparent pixels', () => {

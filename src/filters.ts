@@ -1,5 +1,5 @@
 // Choosing a filter for each row: fixed filters, the minimum-sum and entropy heuristics, and brute force by zlib.
-import { deflateSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { filterRow, type Form } from './forms.ts';
 
 export type Choice = number | 'minsum' | 'entropy' | 'brute' | 'band' | 'band4' | 'band8' | 'band32';
@@ -45,6 +45,23 @@ function filterBands(form: Form, stride: number, height: number, raw: Uint8Array
     }
   }
   return raw;
+}
+
+export function mixBands(streams: Uint8Array[], pitch: number): Uint8Array {
+  const out = new Uint8Array(streams[0].length);
+  const step = 64 * pitch;
+  for (let at = 0; at < out.length; at += step) {
+    const dictionary = out.subarray(Math.max(0, at - 32768), at);
+    let best: Uint8Array | undefined;
+    let bytes = Infinity;
+    for (const stream of streams) {
+      const band = stream.subarray(at, at + step);
+      const size = deflateRawSync(band, { level: 5, memLevel: 7, dictionary }).length;
+      if (size < bytes) { best = band; bytes = size; }
+    }
+    out.set(best!, at);
+  }
+  return out;
 }
 
 /** The filtered image (each row behind its filter byte) for one choice. */

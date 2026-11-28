@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { constants, deflateSync, inflateSync } from 'node:zlib';
 import { readPng, pngFile, ihdr } from './src/png.ts';
 import { analyse, formsOf, type Form } from './src/forms.ts';
-import { filtered, type Choice } from './src/filters.ts';
+import { filtered, mixBands, type Choice } from './src/filters.ts';
 import { deflateOptimal, findMatchesBT, type Options } from './src/deflate.ts';
 import { findMatchesWasm } from './src/wasm-matches.ts';
 import { squeezePalette } from './palette.ts';
@@ -27,7 +27,7 @@ function zlibOf(data: Uint8Array, level: number, strategy = constants.Z_DEFAULT_
   return new Uint8Array(z.buffer, z.byteOffset, z.length);
 }
 
-type Cand = { form: Form; choice: Choice; data: Uint8Array; z: Uint8Array; bytes: number; slot: number };
+type Cand = { form: Form; choice: Choice | 'mixed'; data: Uint8Array; z: Uint8Array; bytes: number; slot: number };
 
 /** How many of zlib's best candidates, and how far behind its best, a light optimal deflate weighs. */
 const FINALISTS = 2;
@@ -102,14 +102,23 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     const choices: Choice[] = b.form.colourType === 2 ? ['band8', 'band32'] : ['band'];
     const slots = filterBuffers.map((_, i) => i).filter((i) => i !== b.slot);
     let alt: Cand | undefined;
+    const bandStreams = [b.data];
     for (const choice of choices) {
       const slot = slots.find((i) => i !== alt?.slot)!;
       if (filterBuffers[slot].length < b.data.length) filterBuffers[slot] = new Uint8Array(b.data.length);
       const data = filtered(b.form, width, height, choice, filterBuffers[slot]);
+      bandStreams.push(data);
       const z = zlibOf(data, SCREEN_LEVEL);
       const bytes = z.length + chunkCost(b.form);
       if (VERBOSE) console.error(`  extra ${b.form.name} ${choice}: ${bytes}`);
       if (!alt || bytes < alt.bytes) alt = { form: b.form, choice, data, z, bytes, slot };
+    }
+    if (b.choice === 'band' && bandStreams.length > 2) {
+      const data = mixBands(bandStreams, width * b.form.bpp + 1);
+      const z = zlibOf(data, SCREEN_LEVEL);
+      const bytes = z.length + chunkCost(b.form);
+      if (VERBOSE) console.error(`  extra ${b.form.name} mixed: ${bytes}`);
+      if (!alt || bytes < alt.bytes) alt = { form: b.form, choice: 'mixed', data, z, bytes, slot: -1 };
     }
     if (alt && alt.bytes * 100 <= b.bytes * 101) {
       const original = zlibOf(b.data, 9);
