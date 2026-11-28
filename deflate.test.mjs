@@ -114,6 +114,17 @@ test('alternate band sizes preserve transparent colours and a partial band', () 
   }
 });
 
+test('four-row grayscale bands preserve samples across a partial final band', () => {
+  const width = 31, height = 17, pitch = width + 1;
+  const samples = noise(width * height);
+  const form = { bpp: 1, colourType: 0, samples };
+  const raw = filtered(form, width, height, 'band4', new Uint8Array(height * pitch));
+  const png = pngFile([['IHDR', ihdr(width, height, 0)], ['IDAT', deflateSync(raw)], ['IEND', new Uint8Array(0)]]);
+  const expected = Uint8Array.from({ length: width * height * 4 }, (_, i) =>
+    i % 4 === 3 ? 255 : samples[i >>> 2]);
+  assert.deepEqual(readPng(png).rgba, expected);
+});
+
 test('palette ordering preserves RGB values of fully transparent pixels', () => {
   const width = 48;
   const height = 32;

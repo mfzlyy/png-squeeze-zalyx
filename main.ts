@@ -58,7 +58,8 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     const choices: Choice[] = form.colourType === 3 && form.name !== 'pal-count'
       ? [0, 2, 'minsum', 'brute']
       : form.colourType === 3 ? [0] : form.colourType === 2
-        ? [0, 'minsum', 'band', 'entropy', 'brute'] : [0, 'minsum', 'entropy', 'brute'];
+        ? [0, 'minsum', 'band', 'entropy', 'brute'] : form.colourType === 0
+          ? [0, 'minsum', 'entropy', 'brute', 'band4'] : [0, 'minsum', 'entropy', 'brute'];
     let bandTried = false;
     for (const choice of choices) {
       if (choice === 'band') {
@@ -66,6 +67,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
         bandTried = true;
       }
       if (choice === 'brute' && bandTried) continue;
+      if (choice === 'band4' && (cands[0].form !== form || cands[0].bytes * 4 > cands[0].data.length)) continue;
       if (choice === 'entropy' && cands[0]?.choice === 'band' && cands[0].bytes < cands[1].bytes * 0.98) continue;
       const slot = filterBuffers.findIndex((_, i) => !cands.some((c) => c.slot === i));
       const size = height * (width * form.bpp + 1);
