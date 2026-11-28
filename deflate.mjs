@@ -12,16 +12,23 @@ for (let n = 0; n < distanceBase.length; n++) {
 }
 const distExtra = (c) => Math.max(0, (c >>> 1) - 1);
 
-function matchTable(data) {
+const workspace = {};
+
+function scratch(name, Type, size) {
+  if (!workspace[name] || workspace[name].length < size) workspace[name] = new Type(size);
+  return workspace[name];
+}
+
+function matchTable(data, pitch) {
   const n = data.length;
-  const words = new Uint32Array(n + 3);
-  const run = new Uint16Array(n + 1);
-  const links = new Int32Array(n);
+  const words = scratch('words', Uint32Array, n + 3);
+  const run = scratch('run', Uint16Array, n + 1);
+  const children = scratch('children', Int32Array, 65536);
   const heads = new Int32Array(1 << 17).fill(-1);
-  const innerRun = new Int32Array(1 << 17).fill(-1);
-  const capacity = 2 * n;
-  const lengths = new Uint16Array(capacity);
-  const distances = new Uint16Array(capacity);
+  const lengths = scratch('lengths', Uint16Array, 3 * n);
+  const distances = scratch('distances', Uint16Array, 3 * n);
+  lengths.fill(0, 0, 3 * n);
+  words[n] = run[n] = 0;
   for (let p = n - 1; p >= 0; p--) {
     words[p] = (words[p + 1] << 8) | data[p];
     run[p] = data[p] === data[p + 1] ? Math.min(258, run[p + 1] + 1) : 1;
@@ -30,52 +37,67 @@ function matchTable(data) {
     const triple = words[p] & 0xffffff;
     const h = (Math.imul(triple, 0x1e35a7bd) >>> 15);
     let q = heads[h];
-    links[p] = q;
     heads[h] = p;
     const max = Math.min(258, n - p);
     const low = Math.max(0, p - 32768);
     const same = run[p];
-    let nearLength = 2;
-    let bestLength = 2;
-    let nearDistance = 0;
-    let bestDistance = 0;
-    if (same >= 3 && same < 258) {
-      const runHash = (Math.imul(words[p + same - 1] ^ (same << 21), 0x1e35a7bd) >>> 15);
-      const r = innerRun[runHash];
-      innerRun[runHash] = p;
-      if (r >= low && run[r] === same && (words[r] & 0xff) === data[p]) {
-        let l = same;
-        while (l + 4 <= max && words[r + l] === words[p + l]) l += 4;
-        while (l < max && data[r + l] === data[p + l]) l++;
-        bestLength = l;
-        bestDistance = p - r;
-      }
-    }
-    for (let misses = 0; q >= low && misses < 28; misses++, q = links[q]) {
-      if ((words[q] & 0xffffff) !== triple) continue;
+    const slot = (p & 32767) * 2;
+    let less = slot;
+    let more = slot + 1;
+    let lessPrefix = 0;
+    let morePrefix = 0;
+    let inherited = false;
+    for (let attempt = 0; q >= low && attempt < 56; attempt++) {
+      const child = (q & 32767) * 2;
       const distance = p - q;
-      const target = distance <= 256 ? nearLength : bestLength;
-      if (target >= max || data[q + target] !== data[p + target]) continue;
-      let l = Math.max(3, Math.min(same, run[q], max));
+      let l = Math.min(lessPrefix, morePrefix);
+      if (l === 0 && data[p] === data[q]) l = Math.min(same, run[q], max);
       while (l + 4 <= max && words[q + l] === words[p + l]) l += 4;
       while (l < max && data[q + l] === data[p + l]) l++;
-      if (distance <= 256 && l > nearLength) {
-        nearLength = l;
-        nearDistance = distance;
+      const at = p + (distance <= 256 ? 0 : distance <= 4096 ? n : 2 * n);
+      if (l >= 3 && (l > lengths[at] || (l === lengths[at] && distance < distances[at]))) {
+        lengths[at] = l;
+        distances[at] = distance;
       }
-      if (l > bestLength || (l === bestLength && distance < bestDistance)) {
-        bestLength = l;
-        bestDistance = distance;
+      if (l === max) {
+        if (distance === 32768) break;
+        children[less] = children[child];
+        children[more] = children[child + 1];
+        inherited = true;
+        break;
       }
-      if (l === max && (nearLength >= max || distance > 256)) break;
+      if (distance === 32768) break;
+      if (data[q + l] < data[p + l]) {
+        children[less] = q;
+        less = child + 1;
+        q = children[less];
+        lessPrefix = l;
+      } else {
+        children[more] = q;
+        more = child;
+        q = children[more];
+        morePrefix = l;
+      }
     }
-    if (nearDistance !== 0 && nearDistance !== bestDistance) {
-      lengths[p] = nearLength;
-      distances[p] = nearDistance;
+    if (!inherited) children[less] = children[more] = -1;
+    for (let distance = pitch; distance && lengths[p] < max && distance <= Math.min(32768, p, 3 * pitch); distance += pitch) {
+      const prev = p - distance;
+      if ((words[prev] & 0xffffff) !== triple) continue;
+      const at = p + (distance <= 4096 ? n : 2 * n);
+      const current = lengths[at] || 2;
+      if (current === max || data[prev + current] !== data[p + current]) continue;
+      let l = Math.min(max, Math.max(3, Math.min(same, run[prev])));
+      while (l + 4 <= max && words[prev + l] === words[p + l]) l += 4;
+      while (l < max && data[prev + l] === data[p + l]) l++;
+      if (l > current) {
+        lengths[at] = l;
+        distances[at] = distance;
+      }
     }
-    if (bestDistance !== 0) {
-      lengths[n + p] = bestLength;
-      distances[n + p] = bestDistance;
+    // Longer-distance alternatives with no extra reach rarely offset their distance cost.
+    if (lengths[n + p] <= lengths[p]) lengths[n + p] = 0;
+    if (lengths[2 * n + p] <= Math.max(lengths[p], lengths[n + p])) {
+      lengths[2 * n + p] = 0;
     }
   }
   return { lengths, distances };
@@ -203,6 +225,9 @@ function dynamic(litFrequency, distFrequency) {
     }
     while (run-- > 0) push(size, 0, 0);
   }
+  if (count.reduce((total, frequency) => total + Number(frequency !== 0), 0) === 1) {
+    count[count[0] ? 1 : 0] = 1;
+  }
   const cl = tree(count, 7);
   let nc = 19;
   while (nc > 4 && cl[clOrder[nc - 1]] === 0) nc--;
@@ -214,53 +239,79 @@ function dynamic(litFrequency, distFrequency) {
   return { lit, dist, nl, nd, nc, cl, encoded, cost };
 }
 
+function prices(frequency, fallback) {
+  const total = frequency.reduce((sum, f) => sum + f, 0);
+  return Uint8Array.from(frequency, (f) => f ? Math.round(4 * Math.max(1, Math.log2(total / f))) : fallback);
+}
+
 function parse(data, matches, blocks) {
   const { lengths, distances } = matches;
   const n = data.length;
-  const cost = new Uint32Array(n + 1);
-  const chosen = new Uint16Array(n);
-  const chosenFar = new Uint8Array(n);
+  const cost = scratch('cost', Uint32Array, n + 1);
+  const chosen = scratch('chosen', Uint16Array, n);
+  const chosenFar = scratch('chosenFar', Uint8Array, n);
   const out = [];
-  for (const { start, end, lit, dist } of blocks) {
-    const literalCost = Uint8Array.from(lit, (v) => (v || 13) * 4);
-    const lc = Uint8Array.from(lengthCode, (code) => ((lit[257 + code] || 12) + lengthExtra[code]) * 4);
-    const dc = Uint8Array.from(distanceCode, (code) => ((dist[code] || 11) + distExtra(code)) * 4);
+  for (const { start, end, lit, dist, literalPrices, distancePrices } of blocks) {
+    const literalCost = literalPrices ?? Uint8Array.from(lit, (v) => (v || 13) * 4);
+    const matchCost = distancePrices ?? Uint8Array.from(dist, (v) => (v || 11) * 4);
+    const lc = Uint8Array.from(lengthCode, (code) => literalCost[257 + code] + 4 * lengthExtra[code]);
+    const dc = Uint8Array.from(distanceCode, (code) => matchCost[code] + 4 * distExtra(code));
     cost[end] = 0;
+    const minima = new Uint16Array(512 * 5);
     for (let p = end - 1; p >= start; p--) {
       let best = cost[p + 1] + literalCost[data[p]];
       let bestLength = 1;
       let far = 0;
       const remaining = end - p;
-      for (let k = 0; k < 2; k++) {
-        const at = k === 0 ? p : n + p;
+      let covered = 2;
+      let cheapest = Infinity;
+      for (let k = 0; k < 3; k++) {
+        const at = p + k * n;
         const max = Math.min(lengths[at], remaining);
         if (max < 3) continue;
         const d = dc[distances[at]];
-        if (max >= 48) {
-          const last = cost[p + max] + lc[max] + d;
-          if (last < best) { best = last; bestLength = max; far = k; }
-          for (let l = max - 1; l >= max - 4; l--) {
-            const c = cost[p + l] + lc[l] + d;
-            if (c < best) { best = c; bestLength = l; far = k; }
-          }
-          for (let l = 18; l < max - 4; l = l < 67 ? l + 16 : l + 32) {
-            const c = cost[p + l] + lc[l] + d;
-            if (c < best) { best = c; bestLength = l; far = k; }
-          }
+        const startLength = d >= cheapest ? covered + 1 : 3;
+        if (max < startLength) continue;
+        if (d <= cheapest) {
+          covered = max;
+          cheapest = d;
         }
-        const exact = Math.min(max, max >= 48 ? 11 : 47);
-        for (let l = 3; l <= exact; l++) {
-          const c = cost[p + l] + lc[l] + d;
+        const startCode = lengthCode[startLength];
+        const endCode = lengthCode[max];
+        for (let code = startCode; code <= endCode; code++) {
+          const low = Math.max(startLength, lengthBase[code]);
+          const span = Math.min(lengthBase[code + 1] ?? 259, max + 1) - low;
+          let l = low;
+          if (span > 1) {
+            const lg = 31 - Math.clz32(span);
+            const section = (lg - 1) * 512;
+            const left = p + low;
+            const right = left + span - (1 << lg);
+            const a = low + minima[section + (left & 511)];
+            const b = right - p + minima[section + (right & 511)];
+            l = cost[p + a] < cost[p + b] ? a : b;
+          }
+          const c = cost[p + l] + lc[low] + d;
           if (c < best) { best = c; bestLength = l; far = k; }
         }
       }
       cost[p] = best;
       chosen[p] = bestLength;
       chosenFar[p] = far;
+      const slot = p & 511;
+      minima[slot] = cost[p] < cost[p + 1] ? 0 : 1;
+      for (let lg = 1; lg < 5; lg++) {
+        const half = 1 << lg;
+        if (remaining < half) break;
+        const prior = (lg - 1) * 512;
+        const a = minima[prior + slot];
+        const b = half + minima[prior + ((p + half) & 511)];
+        minima[lg * 512 + slot] = cost[p + a] < cost[p + b] ? a : b;
+      }
     }
     for (let p = start; p < end;) {
       const m = chosen[p];
-      out.push(m === 1 ? data[p] : (m << 16) | distances[p + (chosenFar[p] ? n : 0)]);
+      out.push(m === 1 ? data[p] : (m << 16) | distances[p + chosenFar[p] * n]);
       p += m;
     }
   }
@@ -309,7 +360,7 @@ function split(tokens) {
       if (size < cost[end]) {
         cost[end] = size;
         from[end] = start;
-        models[end] = model;
+        models[end] = { ...model, literalPrices: prices(lf, 49), distancePrices: prices(df, 36) };
       }
     }
   }
@@ -388,19 +439,36 @@ function pack(data, tokens, blocks) {
   return out.subarray(0, at + 4);
 }
 
-export function optimizeDeflate(data, rounds = 2) {
-  const matches = matchTable(data);
-  let blocks = [{
-    start: 0, end: data.length,
-    lit: new Uint8Array(286).fill(8),
-    dist: new Uint8Array(30).fill(5),
-  }];
-  let best = null;
+function greedy(data, { lengths, distances }) {
+  const out = [];
+  const n = data.length;
+  for (let p = 0; p < n;) {
+    let at = p;
+    for (let k = 1; k < 3; k++) {
+      const next = p + k * n;
+      if (lengths[next] > lengths[at] + 2) at = next;
+    }
+    const l = lengths[at];
+    if (l < 3 || (l <= 9 && lengths[p + 1] > l + 2) || (l === 3 && distances[at] > 2048)) {
+      out.push(data[p++]);
+    } else {
+      out.push((l << 16) | distances[at]);
+      p += l;
+    }
+  }
+  return out;
+}
+
+export function optimizeDeflate(data, pitch = 0, rounds = 2) {
+  const matches = matchTable(data, pitch);
+  const initial = greedy(data, matches);
+  let blocks = split(initial);
+  let best = pack(data, initial, blocks);
   for (let i = 0; i < rounds; i++) {
     const tokens = parse(data, matches, blocks);
     blocks = split(tokens);
     const stream = pack(data, tokens, blocks);
-    if (!best || best.length > stream.length) best = stream;
+    if (best.length > stream.length) best = stream;
   }
   return best;
 }

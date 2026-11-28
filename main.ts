@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { constants, crc32, deflateSync, inflateSync } from 'node:zlib';
+import { constants, crc32, deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 import { optimizeDeflate } from './deflate.mjs';
 
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -225,9 +225,9 @@ function rowFilters({ bpp, data }, width, height, context) {
         changes + distinct * 2 - (previous[3] === f ? 9 : 0),
       ];
       if (context) {
-        const dictionary = adaptive[4].subarray(Math.max(0, offset - 16384), offset);
+        const dictionary = adaptive[4].subarray(Math.max(0, offset - 32768), offset);
         const rowData = row.subarray(offset, offset + pitch);
-        const cost = deflateSync(rowData, { level: 3, memLevel: 6, dictionary }).length;
+        const cost = deflateRawSync(rowData, { level: 4, memLevel: 6, dictionary }).length;
         scoresForFilter.push(cost - (previous[4] === f ? 0.5 : 0));
       }
       for (let k = 0; k < adaptive.length; k++) {
@@ -246,13 +246,50 @@ function rowFilters({ bpp, data }, width, height, context) {
   return [...filters, ...adaptive];
 }
 
+function mixRows(alternatives, pitch, height, band, lookahead = 0) {
+  const mixed = Buffer.allocUnsafe(pitch * height);
+  const trial = Buffer.allocUnsafe(pitch * (band + lookahead));
+  for (let row = 0; row < height; row += band) {
+    const start = row * pitch;
+    const end = Math.min(height, row + band) * pitch;
+    const after = Math.min(height, row + band + lookahead) * pitch;
+    const dictionary = mixed.subarray(Math.max(0, start - 32768), start);
+    if (lookahead) trial.set(alternatives[0].subarray(end, after), end - start);
+    let size = Infinity;
+    let best;
+    for (const raw of alternatives) {
+      const part = raw.subarray(start, end);
+      if (lookahead) trial.set(part);
+      const bytes = deflateRawSync(lookahead ? trial.subarray(0, after - start) : part, {
+        level: 4, memLevel: 7, dictionary,
+      }).length;
+      if (bytes < size) {
+        size = bytes;
+        best = part;
+      }
+    }
+    mixed.set(best, start);
+  }
+  return mixed;
+}
+
 function squeeze({ width, height, rgba }) {
   const screened = [];
   for (const form of colorForms(rgba, width)) {
     const extra = (form.palette ? form.palette.length + 12 : 0) +
       (form.transparency ? form.transparency.length + 12 : 0);
     const filters = rowFilters(form, width, height, form.type !== 3);
+    const pitch = width * form.bpp + 1;
+    const mixed = [mixRows(filters, pitch, height, 16), mixRows(filters, pitch, height, 32)];
+    if (form.type !== 3) {
+      const base = [...filters, ...mixed].map((raw) => ({
+        raw, bytes: deflateSync(raw, { level: 4, memLevel: 8 }).length,
+      })).sort((a, b) => a.bytes - b.bytes).slice(0, 5).map((x) => x.raw);
+      mixed.push(mixRows(base, pitch, height, 9, 4));
+    }
+    filters.push(...mixed);
     for (const raw of filters) {
+      if (screened.some((s) => s.form === form && s.raw.equals(raw))) continue;
       const stream = deflateSync(raw, { level: 6, memLevel: 8 });
       screened.push({ form, raw, stream, extra });
       screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
@@ -267,8 +304,14 @@ function squeeze({ width, height, rgba }) {
     }
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }
-  const optimized = optimizeDeflate(winner.raw);
-  if (optimized.length < winner.stream.length) winner.stream = optimized;
+  screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
+  const zlibSize = winner.stream.length + winner.extra;
+  for (const [index, candidate] of screened.entries()) {
+    if (index > 1 || (index > 0 && candidate.stream.length + candidate.extra > zlibSize * 1.045)) break;
+    const optimized = optimizeDeflate(candidate.raw, width * candidate.form.bpp + 1, index ? 1 : 2);
+    if (optimized.length < candidate.stream.length) candidate.stream = optimized;
+    if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
+  }
   return writePng(width, height, winner.form, winner.stream);
 }
 
