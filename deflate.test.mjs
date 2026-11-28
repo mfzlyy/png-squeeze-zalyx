@@ -91,3 +91,11 @@ test('refines Huffman block boundaries when symbol distributions change off the 
   assert.deepEqual(inflateSync(result), raw);
   assert.ok(result.length <= 7823, `compressed to ${result.length} bytes`);
 });
+
+test('preserves literal-heavy streams when coarsening the block split search', () => {
+  const bytes = noise(140_000);
+  bytes.fill(0, 61_000, 61_700);
+  const result = optimizeDeflate(bytes, 0, 1);
+  assert.deepEqual(inflateSync(result), bytes);
+  assert.deepEqual(optimizeDeflate(bytes, 0, 1), result);
+});

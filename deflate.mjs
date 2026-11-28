@@ -41,6 +41,7 @@ function matchTable(data, pitch, channels, deep) {
   const pages = workspace.matchPages ??= [];
   const alternatives = new Uint32Array(180);
   let used = 0;
+  let extraVisits = 64 * n;
   words[n] = run[n] = cyclic[n] = 0;
   for (let p = n - 1; p >= 0; p--) {
     words[p] = (words[p + 1] << 8) | data[p];
@@ -58,6 +59,20 @@ function matchTable(data, pitch, channels, deep) {
     const max = Math.min(258, n - p);
     const low = Math.max(0, p - 32768);
     const same = run[p];
+    if (same === 258 && q === p - 1 && run[q] === 258) {
+      const slot = (p & 32767) * 2;
+      const child = (q & 32767) * 2;
+      children[slot] = children[child];
+      children[slot + 1] = children[child + 1];
+      if (shortHeads) {
+        const hash = Math.imul(triple, 0xc2b2ae35) >>> 16;
+        shortLinks[p & 32767] = shortHeads[hash];
+        shortHeads[hash] = p;
+      }
+      const page = used >>> pageShift;
+      (pages[page] ??= new Uint32Array(pageSize))[used++ & pageMask] = (258 << 16) | 1;
+      continue;
+    }
     let long = -1;
     let phrase = -1;
     if (p + 8 < n && same < 258) {
@@ -84,12 +99,15 @@ function matchTable(data, pitch, channels, deep) {
     let flexible = 0;
     let lastCode = -1;
     for (let attempt = 0; q >= low && attempt < (deep ? 144 : longest < 20 ? 112 : 56); attempt++) {
+      if (attempt >= 3 && extraVisits-- <= 0) break;
       const child = (q & 32767) * 2;
       const distance = p - q;
       let l = Math.min(lessPrefix, morePrefix);
       if (l === 0 && data[p] === data[q]) l = Math.min(same, run[q], max);
       if (channels > 1 && distance === channels) l = Math.max(l, Math.min(max, cyclic[p]));
-      while (l + 8 <= max && words[q + l] === words[p + l] && words[q + l + 4] === words[p + l + 4]) l += 8;
+      while (l + 16 <= max && words[q + l] === words[p + l] && words[q + l + 4] === words[p + l + 4] &&
+          words[q + l + 8] === words[p + l + 8] && words[q + l + 12] === words[p + l + 12]) l += 16;
+      if (l + 8 <= max && words[q + l] === words[p + l] && words[q + l + 4] === words[p + l + 4]) l += 8;
       if (l + 4 <= max && words[q + l] === words[p + l]) l += 4;
       while (l < max && data[q + l] === data[p + l]) l++;
       if (l > longest) {
@@ -221,55 +239,34 @@ function matchTable(data, pitch, channels, deep) {
 function tree(frequencies, limit) {
   let minimum = 0;
   for (;;) {
-    const heap = [];
     const nodes = frequencies.length;
+    const leaves = new Float64Array(nodes);
     const weight = new Uint32Array(nodes * 2);
     const parent = new Uint16Array(nodes * 2);
     const lengths = new Uint8Array(nodes);
-    const before = (a, b) => weight[a] < weight[b] || (weight[a] === weight[b] && a < b);
-    const add = (id) => {
-      let i = heap.length;
-      heap.push(id);
-      while (i > 0) {
-        const p = (i - 1) >>> 1;
-        if (!before(id, heap[p])) break;
-        heap[i] = heap[p];
-        i = p;
-      }
-      heap[i] = id;
-    };
-    const remove = () => {
-      const root = heap[0];
-      const last = heap.pop();
-      if (!heap.length) return root;
-      let i = 0;
-      while (i * 2 + 1 < heap.length) {
-        let c = i * 2 + 1;
-        if (c + 1 < heap.length && before(heap[c + 1], heap[c])) c++;
-        if (!before(heap[c], last)) break;
-        heap[i] = heap[c];
-        i = c;
-      }
-      heap[i] = last;
-      return root;
-    };
+    let count = 0;
     for (let i = 0; i < nodes; i++) {
       if (!frequencies[i]) continue;
       weight[i] = Math.max(frequencies[i], minimum);
-      add(i);
+      leaves[count++] = weight[i] * 512 + i;
     }
-    if (heap.length < 2) {
-      lengths[heap[0] ?? 0] = 1;
+    if (count < 2) {
+      lengths[leaves[0] & 511] = 1;
       return lengths;
     }
+    leaves.subarray(0, count).sort();
+    let leaf = 0;
+    let branch = nodes;
     let top = nodes;
-    while (heap.length > 1) {
-      const a = remove();
-      const b = remove();
+    const take = () => branch === top || (leaf < count && leaves[leaf] < (weight[branch] + 1) * 512)
+      ? leaves[leaf++] & 511 : branch++;
+    for (let k = 1; k < count; k++) {
+      const a = take();
+      const b = take();
       weight[top] = weight[a] + weight[b];
       parent[a] = top;
       parent[b] = top;
-      add(top++);
+      top++;
     }
     for (let i = top - 1; i >= nodes; i--) {
       if (parent[i]) parent[i] = parent[parent[i]] + 1;
@@ -536,13 +533,22 @@ function parse(data, matches, blocks, channels, repeats, exact) {
       chosen[p] = bestLength === 1 ? data[p] : (bestLength << 16) | distance;
       const slot = p & 511;
       minima[slot] = best < cost[p + 1] ? p : p + 1;
-      for (let lg = 1; lg < 5; lg++) {
-        const half = 1 << lg;
-        if (remaining < 2 * half - 1) break;
-        const prior = (lg - 1) * 512;
-        const a = minima[prior + slot];
-        const b = minima[prior + ((p + half) & 511)];
-        minima[lg * 512 + slot] = cost[a] < cost[b] ? a : b;
+      if (remaining >= 3) {
+        let a = minima[slot];
+        let b = minima[(p + 2) & 511];
+        a = minima[512 + slot] = cost[a] < cost[b] ? a : b;
+        if (remaining >= 7) {
+          b = minima[512 + ((p + 4) & 511)];
+          a = minima[1024 + slot] = cost[a] < cost[b] ? a : b;
+          if (remaining >= 15) {
+            b = minima[1024 + ((p + 8) & 511)];
+            a = minima[1536 + slot] = cost[a] < cost[b] ? a : b;
+            if (remaining >= 31) {
+              b = minima[1536 + ((p + 16) & 511)];
+              minima[2048 + slot] = cost[a] < cost[b] ? a : b;
+            }
+          }
+        }
       }
     }
     for (let p = start; p < end;) {
@@ -555,6 +561,7 @@ function parse(data, matches, blocks, channels, repeats, exact) {
 }
 
 function split(tokens, window = 1024) {
+  window = Math.max(window, Math.ceil(tokens.length / 192));
   const windows = Math.ceil(tokens.length / window);
   const segments = [];
   const offsets = new Uint32Array(windows + 1);
@@ -597,16 +604,19 @@ function split(tokens, window = 1024) {
       if (size < cost[end]) {
         cost[end] = size;
         from[end] = start;
-        models[end] = { ...model, literalPrices: prices(lf, 49), distancePrices: prices(df, 36) };
+        models[end] = model;
       }
     }
   }
   const blocks = [];
   for (let end = windows; end;) {
     const start = from[end];
+    const low = start * window;
+    const high = Math.min(tokens.length, end * window);
+    const [lit, dist] = histogram(tokens, low, high);
     blocks.push({
       start: offsets[start], end: offsets[end],
-      low: start * window, high: Math.min(tokens.length, end * window),
+      low, high, literalPrices: prices(lit, 49), distancePrices: prices(dist, 36),
       ...models[end],
     });
     end = start;
@@ -764,7 +774,7 @@ export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep 
     blocks = split(tokens, deep && i >= 1 ? 768 : 1024);
     const stream = pack(data, tokens, blocks);
     if (best.length > stream.length) best = stream;
-    if (i >= 1 || rounds === 1) {
+    if ((i >= 1 && (i <= 3 || (i & 1) === 1)) || rounds === 1) {
       const finer = split(tokens, deep ? 448 : 576);
       const polished = polishBlocks(tokens, finer);
       const alternative = pack(data, tokens, polished);
