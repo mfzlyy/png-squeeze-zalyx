@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { constants, deflateSync, inflateSync } from 'node:zlib';
 import { readPng, pngFile, ihdr } from './src/png.ts';
 import { analyse, formsOf, type Form } from './src/forms.ts';
-import { filtered, mixBands, type Choice } from './src/filters.ts';
+import { filtered, mixBands, refineFilterBoundaries, type Choice } from './src/filters.ts';
 import { deflateOptimal, findMatchesBT, type Options } from './src/deflate.ts';
 import { findMatchesWasm } from './src/wasm-matches.ts';
 import { squeezePalette } from './palette.ts';
@@ -132,6 +132,18 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
         b = alt;
         M = null;
       }
+    }
+  }
+  if ((b.form.colourType === 2 || b.form.colourType === 6) &&
+      (b.choice === 'band' || b.choice === 'band8' || b.choice === 'band32' || b.choice === 'mixed')) {
+    const slot = filterBuffers.findIndex((_, i) => i !== b.slot);
+    if (filterBuffers[slot].length < b.data.length) filterBuffers[slot] = new Uint8Array(b.data.length);
+    const data = refineFilterBoundaries(b.form, width, height, b.data, filterBuffers[slot]);
+    const z = zlibOf(data, 9);
+    if (VERBOSE) console.error(`  boundary comparison: ${b.z.length} / ${z.length}`);
+    if (z.length < Math.min(b.z.length, zlibOf(b.data, 9).length)) {
+      b = { form: b.form, choice: b.choice, data, z, bytes: z.length + chunkCost(b.form), slot };
+      M = null;
     }
   }
   const options = dense ? { ...DEFLATE, depth: 72, passes: 5, blockPasses: 3 } : DEFLATE;

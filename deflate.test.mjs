@@ -4,7 +4,7 @@ import { deflateSync, inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
 import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
 import { findMatchesWasm } from './src/wasm-matches.ts';
-import { filtered, mixBands } from './src/filters.ts';
+import { filtered, mixBands, refineFilterBoundaries } from './src/filters.ts';
 import { ihdr, pngFile, readPng } from './src/png.ts';
 import { squeezePalette } from './palette.ts';
 
@@ -112,6 +112,25 @@ test('alternate band sizes preserve transparent colours and a partial band', () 
     const png = pngFile([['IHDR', ihdr(width, height, 6)], ['IDAT', deflateSync(raw)], ['IEND', new Uint8Array(0)]]);
     assert.deepEqual(Buffer.from(readPng(png).rgba), samples);
   }
+});
+
+test('refining band boundaries preserves exact RGB values even at zero alpha', () => {
+  const width = 31, height = 41, pitch = 4 * width + 1;
+  const row = noise(pitch - 1);
+  row[3] = 0;
+  const samples = Buffer.concat(Array.from({ length: height }, (_, y) =>
+    y < 20 ? row : noise(pitch - 1 + y).subarray(y)));
+  const form = { bpp: 4, colourType: 6, samples };
+  const source = filtered(form, width, height, 0, new Uint8Array(height * pitch));
+  const up = filtered(form, width, height, 2, new Uint8Array(height * pitch));
+  source.set(up.subarray(17 * pitch, 28 * pitch), 17 * pitch);
+  const original = source.slice();
+  const refine = () => refineFilterBoundaries(form, width, height, source, new Uint8Array(source.length));
+  const raw = refine();
+  assert.deepEqual(source, original);
+  assert.deepEqual(refine(), raw);
+  const png = pngFile([['IHDR', ihdr(width, height, 6)], ['IDAT', deflateSync(raw)], ['IEND', new Uint8Array(0)]]);
+  assert.deepEqual(Buffer.from(readPng(png).rgba), samples);
 });
 
 test('four-row grayscale bands preserve samples across a partial final band', () => {

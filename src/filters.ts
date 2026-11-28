@@ -64,6 +64,50 @@ export function mixBands(streams: Uint8Array[], pitch: number): Uint8Array {
   return out;
 }
 
+export function refineFilterBoundaries(form: Form, width: number, height: number, source: Uint8Array,
+  scratch: Uint8Array): Uint8Array {
+  const stride = width * form.bpp;
+  const pitch = stride + 1;
+  const out = scratch.subarray(0, source.length);
+  out.set(source);
+  const changed = new Uint8Array(8 * pitch);
+  function writeRows(from: number, to: number, filter: number) {
+    for (let y = from; y < to; y++) {
+      const at = y * stride;
+      out[y * pitch] = filter;
+      filterRow(filter, form.samples.subarray(at, at + stride),
+        y ? form.samples.subarray(at - stride, at) : null, form.bpp,
+        out.subarray(y * pitch + 1, (y + 1) * pitch));
+    }
+  }
+  for (let y = 1; y < height; y++) {
+    const left = source[(y - 1) * pitch], right = source[y * pitch];
+    if (left === right) continue;
+    let lo = y, hi = y;
+    while (lo > Math.max(0, y - 8) && out[(lo - 1) * pitch] === left) lo--;
+    while (hi < Math.min(height, y + 8) && source[hi * pitch] === right) hi++;
+    const at = lo * pitch;
+    const window = out.subarray(at, Math.min(height, hi + 8) * pitch);
+    const dictionary = out.subarray(Math.max(0, at - 32768), at);
+    const cost = () => deflateRawSync(window, { level: 5, memLevel: 8, dictionary }).length;
+    let best = cost(), boundary = y;
+    for (const offset of [-8, -4, -2, -1, 1, 2, 4, 8]) {
+      const to = y + offset;
+      if (to < lo || to > hi) continue;
+      const fromRow = Math.min(y, to), toRow = Math.max(y, to);
+      const fromByte = fromRow * pitch, toByte = toRow * pitch;
+      const save = changed.subarray(0, toByte - fromByte);
+      save.set(out.subarray(fromByte, toByte));
+      writeRows(fromRow, toRow, offset < 0 ? right : left);
+      const trial = cost();
+      if (trial < best) { best = trial; boundary = to; }
+      out.set(save, fromByte);
+    }
+    if (boundary !== y) writeRows(Math.min(y, boundary), Math.max(y, boundary), boundary < y ? right : left);
+  }
+  return out;
+}
+
 /** The filtered image (each row behind its filter byte) for one choice. */
 export function filtered(form: Form, width: number, height: number, choice: Choice, scratch: Uint8Array, context = 32768, level = 3): Uint8Array {
   const bpp = form.bpp;
