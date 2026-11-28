@@ -444,14 +444,13 @@ function squeeze({ width, height, rgba }) {
     .map((candidate) => ({
       candidate, estimate: candidate.stream.length * (0.65 + 0.35 * sampleRatio(candidate, width, height)) + candidate.extra,
     }))
-    .sort((a, b) => a.estimate - b.estimate).slice(0, 2).map(({ candidate }) => candidate);
+    .sort((a, b) => a.estimate - b.estimate).slice(0, 1).map(({ candidate }) => candidate);
   if (unfilteredPalette && winner.form.type === 3 && !finalists.includes(unfilteredPalette)) {
     finalists.push(unfilteredPalette);
   }
   for (const [index, candidate] of finalists.entries()) {
     const pitch = width * candidate.form.bpp + 1;
-    const rounds = index === 0 ? 3 : candidate === unfilteredPalette ? 2 : 1;
-    const optimized = optimizeDeflate(candidate.raw, pitch, rounds, candidate.form.bpp);
+    const optimized = optimizeDeflate(candidate.raw, pitch, 2, candidate.form.bpp, index === 0);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }

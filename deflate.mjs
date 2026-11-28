@@ -689,8 +689,7 @@ function greedy(data, { offsets, pages }) {
   return out;
 }
 
-export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1) {
-  const deep = rounds >= 3;
+export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep = rounds >= 3) {
   const matches = matchTable(data, pitch, channels, deep);
   const initial = greedy(data, matches);
   let blocks = split(initial);
