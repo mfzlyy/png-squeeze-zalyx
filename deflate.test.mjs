@@ -2,8 +2,33 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
+import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
+import { readPng } from './src/png.ts';
+import { squeezePalette } from './palette.ts';
 
 const { optimizeDeflate } = deflate;
+
+test('binary-tree optimal encoding preserves runs and mixed literals deterministically', () => {
+  const motifs = Buffer.from('a'.repeat(413) + 'bcdef'.repeat(47));
+  const raw = Buffer.concat([motifs, noise(2000), motifs, noise(2000)]);
+  const options = { depth: 128, nice: 258, passes: 4, blockPasses: 2, maxBlocks: 16, reps: 4 };
+  const compress = () => deflateOptimal(raw, options, findMatchesBT(raw, options.depth, options.nice));
+  const stream = compress();
+  assert.deepEqual(inflateSync(stream), raw);
+  assert.deepEqual(compress(), stream);
+});
+
+test('palette ordering preserves RGB values of fully transparent pixels', () => {
+  const width = 48;
+  const height = 32;
+  const rgba = Uint8Array.from({ length: width * height * 4 }, (_, i) => {
+    const color = ((i >> 4) + (i >> 8)) % 19;
+    return [color * 13, 37, 255 - color, color < 10 ? 0 : 255][i % 4];
+  });
+  const png = squeezePalette(width, height, rgba);
+  assert.deepEqual(readPng(png), { width, height, rgba });
+  assert.deepEqual(squeezePalette(width, height, rgba), png);
+});
 
 function noise(length) {
   const bytes = Buffer.alloc(length);
