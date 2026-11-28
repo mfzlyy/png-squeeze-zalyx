@@ -647,7 +647,10 @@ function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: numb
       best = { p, bits };
       if (gain < bits * CONVERGED) break;
     } else if (it >= 1) break;
-    model = modelOf(st);
+    const next = modelOf(st);
+    if (next.lit.every((cost, i) => cost === model.lit[i]) &&
+        next.dist.every((cost, i) => cost === model.dist[i])) break;
+    model = next;
   }
   return best!;
 }

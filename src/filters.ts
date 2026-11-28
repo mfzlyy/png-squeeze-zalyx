@@ -1,5 +1,5 @@
 // Choosing a filter for each row: fixed filters, the minimum-sum and entropy heuristics, and brute force by zlib.
-import { deflateRawSync, deflateSync } from 'node:zlib';
+import { deflateRawSync } from 'node:zlib';
 import { filterRow, type Form } from './forms.ts';
 
 export type Choice = number | 'minsum' | 'entropy' | 'brute' | 'band' | 'band4' | 'band8' | 'band32';
@@ -40,7 +40,7 @@ function filterBands(form: Form, stride: number, height: number, raw: Uint8Array
         filterRow(f, samples.subarray(row, row + stride), r ? samples.subarray(row - stride, row) : null,
           bpp, band.subarray(dst + 1, dst + pitch));
       }
-      const bytes = deflateSync(band, { level, memLevel: 9, dictionary }).length;
+      const bytes = deflateRawSync(band, { level, memLevel: 9, dictionary }).length;
       if (bytes < min) { min = bytes; raw.set(band, at); }
     }
   }
@@ -97,7 +97,7 @@ export function filtered(form: Form, width: number, height: number, choice: Choi
       let cost: number;
       if (choice === 'minsum') cost = signedSum(trial[t], 1);
       else if (choice === 'entropy') cost = entropyOf(trial[t], 1, hist);
-      else cost = deflateSync(trial[t], before.length ? { level, memLevel, dictionary: before } : { level, memLevel }).length;
+      else cost = deflateRawSync(trial[t], before.length ? { level, memLevel, dictionary: before } : { level, memLevel }).length;
       if (cost < bestCost) { bestCost = cost; best = t; }
     }
     raw.set(trial[best], at);

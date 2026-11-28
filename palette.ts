@@ -59,12 +59,18 @@ function* paletteForms(rgba, width) {
     }
     const adjacency = new Uint32Array(colors.length ** 2);
     const n = colors.length;
-    for (let p = 0; p < indices.length; p++) {
-      const a = indices[p];
-      for (const b of [p % width ? indices[p - 1] : a, p >= width ? indices[p - width] : a]) {
-        if (a !== b) {
-          adjacency[a * n + b]++;
-          adjacency[b * n + a]++;
+    for (let row = 0; row < indices.length; row += width) {
+      for (let p = row; p < row + width; p++) {
+        const a = indices[p];
+        const left = p === row ? a : indices[p - 1];
+        const above = row ? indices[p - width] : a;
+        if (a !== left) {
+          adjacency[a * n + left]++;
+          adjacency[left * n + a]++;
+        }
+        if (a !== above) {
+          adjacency[a * n + above]++;
+          adjacency[above * n + a]++;
         }
       }
     }
@@ -276,6 +282,7 @@ export function squeezePalette(width, height, rgba, useWasm = true) {
     .slice(0, 3);
   const finalists = eligible.slice(0, 1);
   if (unfilteredPalette && unfilteredPalette.stream.length * 6 < unfilteredPalette.raw.length &&
+      unfilteredPalette.stream.length + unfilteredPalette.extra <= zlibSize * 1.15 &&
       !finalists.includes(unfilteredPalette)) {
     finalists.push(unfilteredPalette);
   }
@@ -284,7 +291,7 @@ export function squeezePalette(width, height, rgba, useWasm = true) {
     const { raw } = candidate;
     const bytes = candidate.stream.length;
     const expensive = bytes * 5 >= width * height;
-    const rounds = index === 0 && !expensive ? 3 : 1;
+    const rounds = index === 0 && !expensive ? 4 : 1;
     const optimized = optimizeDeflate(raw, pitch, rounds, candidate.form.bpp, index === 0, useWasm);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
