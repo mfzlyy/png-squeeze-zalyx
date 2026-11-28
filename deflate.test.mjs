@@ -29,3 +29,20 @@ test('preserves matches across block boundaries and window rollover', () => {
   assert.deepEqual(inflateSync(compressed), raw);
   assert.deepEqual(optimizeDeflate(raw, 1024), compressed);
 });
+
+test('preserves multichannel periods interrupted by row boundaries', () => {
+  const pitch = 769;
+  const raw = Buffer.alloc(pitch * 96);
+  for (let row = 0; row < 96; row++) {
+    const start = row * pitch;
+    raw[start] = row % 5;
+    for (let p = start + 1; p < start + pitch; p += 3) {
+      raw[p] = (p - start) % 37 === 0 ? row : 22;
+      raw[p + 1] = 47;
+      raw[p + 2] = 115;
+    }
+  }
+  const compressed = optimizeDeflate(raw, pitch, 2, 3);
+  assert.deepEqual(inflateSync(compressed), raw);
+  assert.deepEqual(optimizeDeflate(raw, pitch, 2, 3), compressed);
+});

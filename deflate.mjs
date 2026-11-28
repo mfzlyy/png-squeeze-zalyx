@@ -11,8 +11,9 @@ for (let n = 0; n < distanceBase.length; n++) {
   distanceCode.fill(n, distanceBase[n], distanceBase[n + 1] ?? 32769);
 }
 const distExtra = (c) => Math.max(0, (c >>> 1) - 1);
-const matchBuckets = 5;
-const bucketOf = (distance) => distance <= 8 ? 0 : distance <= 96 ? 1 : distance <= 768 ? 2 : distance <= 6144 ? 3 : 4;
+const pageShift = 20;
+const pageSize = 1 << pageShift;
+const pageMask = pageSize - 1;
 
 const workspace = {};
 
@@ -21,21 +22,28 @@ function scratch(name, Type, size) {
   return workspace[name];
 }
 
-function matchTable(data, pitch) {
+function matchTable(data, pitch, channels) {
   const n = data.length;
   const words = scratch('words', Uint32Array, n + 3);
   const run = scratch('run', Uint16Array, n + 1);
+  const cyclic = scratch('cyclic', Uint16Array, n + 1);
   const children = scratch('children', Int32Array, 65536);
   const heads = new Int32Array(1 << 17).fill(-1);
-  const lengths = scratch('lengths', Uint16Array, matchBuckets * n);
-  const distances = scratch('distances', Uint16Array, matchBuckets * n);
-  lengths.fill(0, 0, matchBuckets * n);
-  words[n] = run[n] = 0;
+  const longHeads = new Int32Array(1 << 18).fill(-1);
+  const offsets = scratch('offsets', Uint32Array, n + 1);
+  const pages = workspace.matchPages ??= [];
+  const alternatives = new Uint32Array(80);
+  let used = 0;
+  words[n] = run[n] = cyclic[n] = 0;
   for (let p = n - 1; p >= 0; p--) {
     words[p] = (words[p + 1] << 8) | data[p];
     run[p] = data[p] === data[p + 1] ? Math.min(258, run[p + 1] + 1) : 1;
+    if (channels > 1) {
+      cyclic[p] = p >= channels && data[p] === data[p - channels] ? Math.min(258, cyclic[p + 1] + 1) : 0;
+    }
   }
   for (let p = 0; p + 2 < n; p++) {
+    offsets[p] = used;
     const triple = words[p] & 0xffffff;
     const h = (Math.imul(triple, 0x1e35a7bd) >>> 15);
     let q = heads[h];
@@ -43,23 +51,43 @@ function matchTable(data, pitch) {
     const max = Math.min(258, n - p);
     const low = Math.max(0, p - 32768);
     const same = run[p];
+    let long = -1;
+    if (p + 8 < n && same < 258) {
+      const h2 = same >= 4
+        ? (Math.imul(same ^ words[p + same - 1], 0xc2b2ae35) ^ words[p]) >>> 14
+        : (Math.imul(words[p], 0x9e3779b1) + Math.imul(words[p + 4], 0x85ebca6b)) >>> 14;
+      long = longHeads[h2];
+      longHeads[h2] = p;
+    }
     const slot = (p & 32767) * 2;
     let less = slot;
     let more = slot + 1;
     let lessPrefix = 0;
     let morePrefix = 0;
     let inherited = false;
-    for (let attempt = 0; q >= low && attempt < 56; attempt++) {
+    let count = 0;
+    let longest = 2;
+    let flexible = 0;
+    let lastCode = -1;
+    for (let attempt = 0; q >= low && attempt < (longest < 20 ? 112 : 56); attempt++) {
       const child = (q & 32767) * 2;
       const distance = p - q;
       let l = Math.min(lessPrefix, morePrefix);
       if (l === 0 && data[p] === data[q]) l = Math.min(same, run[q], max);
+      if (channels > 1 && distance === channels) l = Math.max(l, Math.min(max, cyclic[p]));
       while (l + 4 <= max && words[q + l] === words[p + l]) l += 4;
       while (l < max && data[q + l] === data[p + l]) l++;
-      const at = p + bucketOf(distance) * n;
-      if (l >= 3 && (l > lengths[at] || (l === lengths[at] && distance < distances[at]))) {
-        lengths[at] = l;
-        distances[at] = distance;
+      if (l > longest) {
+        alternatives[count++] = (l << 16) | distance;
+        longest = l;
+        lastCode = distanceCode[distance];
+      } else if (l >= 3 && l >= longest - 1 && l <= 25 && flexible < 4) {
+        const code = distanceCode[distance];
+        if (code !== lastCode && code <= lastCode + 5) {
+          alternatives[count++] = (l << 16) | distance;
+          lastCode = code;
+          flexible++;
+        }
       }
       if (l === max) {
         if (distance === 32768) break;
@@ -82,29 +110,54 @@ function matchTable(data, pitch) {
       }
     }
     if (!inherited) children[less] = children[more] = -1;
-    for (let distance = pitch; distance && lengths[p] < max && distance <= Math.min(32768, p, 3 * pitch); distance += pitch) {
+    if (long >= low && (words[long] & 0xffffff) === triple) {
+      const distance = p - long;
+      let i = 0;
+      let covered = 2;
+      while (i < count && (alternatives[i] & 65535) <= distance) {
+        covered = Math.max(covered, alternatives[i++] >>> 16);
+      }
+      if (covered < max && data[long + covered] === data[p + covered]) {
+        let l = Math.max(3, Math.min(same, run[long], max));
+        while (l + 4 <= max && words[long + l] === words[p + l]) l += 4;
+        while (l < max && data[long + l] === data[p + l]) l++;
+        if (l > covered) {
+          alternatives.copyWithin(i + 1, i, count++);
+          alternatives[i] = (l << 16) | distance;
+        }
+      }
+    }
+    let before = 0;
+    let bestLength = 2;
+    for (let distance = pitch; distance && distance <= Math.min(32768, p, 3 * pitch); distance += pitch) {
+      while (before < count && (alternatives[before] & 65535) <= distance) {
+        bestLength = Math.max(bestLength, alternatives[before++] >>> 16);
+      }
+      if (bestLength === max) break;
       const prev = p - distance;
       if ((words[prev] & 0xffffff) !== triple) continue;
-      const at = p + bucketOf(distance) * n;
-      const current = lengths[at] || 2;
-      if (current === max || data[prev + current] !== data[p + current]) continue;
+      if (data[prev + bestLength] !== data[p + bestLength]) continue;
       let l = Math.min(max, Math.max(3, Math.min(same, run[prev])));
       while (l + 4 <= max && words[prev + l] === words[p + l]) l += 4;
       while (l < max && data[prev + l] === data[p + l]) l++;
-      if (l > current) {
-        lengths[at] = l;
-        distances[at] = distance;
+      if (l > bestLength) {
+        alternatives.copyWithin(before + 1, before, count++);
+        alternatives[before++] = (l << 16) | distance;
+        bestLength = l;
       }
     }
-    // Longer-distance alternatives with no extra reach rarely offset their distance cost.
-    let covered = lengths[p];
-    for (let k = 1; k < matchBuckets; k++) {
-      const at = p + k * n;
-      if (lengths[at] <= covered) lengths[at] = 0;
-      else covered = lengths[at];
+    longest = 2;
+    for (let k = 0; k < count; k++) {
+      const match = alternatives[k];
+      const length = match >>> 16;
+      if (length < longest - 1 || (length <= longest && length > 25)) continue;
+      const page = used >>> pageShift;
+      (pages[page] ??= new Uint32Array(pageSize))[used++ & pageMask] = match;
+      longest = Math.max(longest, length);
     }
   }
-  return { lengths, distances };
+  offsets.fill(used, Math.max(0, n - 2), n + 1);
+  return { offsets, pages, run };
 }
 
 function tree(frequencies, limit) {
@@ -188,9 +241,84 @@ function codes(lengths) {
   });
 }
 
-function dynamic(litFrequency, distFrequency) {
-  const lit = tree(litFrequency, 15);
-  const dist = tree(distFrequency, 15);
+function smooth(frequency) {
+  const out = frequency.slice();
+  for (let start = 0; start < frequency.length;) {
+    const first = frequency[start];
+    let end = start + 1;
+    let sum = first;
+    if (first) {
+      const margin = Math.max(1, first * 0.15);
+      while (end < frequency.length && frequency[end] && Math.abs(frequency[end] - first) <= margin) {
+        sum += frequency[end++];
+      }
+      if (end - start >= 4) out.fill(Math.round(sum / (end - start)), start, end);
+    }
+    start = end;
+  }
+  return out;
+}
+
+function fitHeader(encoded, count) {
+  if (count.reduce((total, frequency) => total + Number(frequency !== 0), 0) === 1) {
+    count[count[0] ? 1 : 0] = 1;
+  }
+  const cl = tree(count, 7);
+  let nc = 19;
+  while (nc > 4 && cl[clOrder[nc - 1]] === 0) nc--;
+  let cost = 17 + nc * 3;
+  for (const [symbol, , bits] of encoded) cost += cl[symbol] + bits;
+  return { cl, nc, cost, encoded };
+}
+
+function improveHeader(sizes, cl) {
+  const length = new Uint16Array(sizes.length);
+  const symbols = new Uint8Array(sizes.length);
+  const cost = new Uint32Array(sizes.length + 1);
+  for (let at = sizes.length - 1; at >= 0; at--) {
+    const value = sizes[at];
+    let end = at + 1;
+    while (end < sizes.length && end - at < 138 && sizes[end] === value) end++;
+    cost[at] = (cl[value] || 7) + cost[at + 1];
+    length[at] = 1;
+    symbols[at] = value;
+    const sameAsPrevious = at > 0 && sizes[at - 1] === value;
+    for (let span = 3; span <= end - at; span++) {
+      if (span > 6 && value !== 0) break;
+      let bits = Infinity;
+      let symbol = 16;
+      if (span <= 6 && sameAsPrevious) bits = (cl[16] || 7) + 2;
+      if (value === 0) {
+        const zero = span <= 10 ? 17 : 18;
+        const zeroBits = (cl[zero] || 7) + (zero === 17 ? 3 : 7);
+        if (zeroBits < bits) {
+          bits = zeroBits;
+          symbol = zero;
+        }
+      }
+      const next = bits + cost[at + span];
+      if (next < cost[at]) {
+        cost[at] = next;
+        length[at] = span;
+        symbols[at] = symbol;
+      }
+    }
+  }
+  const encoded = [];
+  const count = new Uint32Array(19);
+  for (let at = 0; at < sizes.length; at += length[at]) {
+    const symbol = symbols[at];
+    const len = length[at];
+    encoded.push([symbol, symbol < 16 ? 0 : len - (symbol === 18 ? 11 : 3),
+      symbol === 16 ? 2 : symbol === 17 ? 3 : symbol === 18 ? 7 : 0]);
+    count[symbol]++;
+  }
+  return fitHeader(encoded, count);
+}
+
+function dynamic(litFrequency, distFrequency, polish = 0) {
+  const lit = tree(polish === 2 ? smooth(litFrequency) : litFrequency, 15);
+  const dist = tree(polish === 2 ? smooth(distFrequency) : distFrequency, 15);
   let nl = lit.length;
   let nd = dist.length;
   while (nl > 257 && lit[nl - 1] === 0) nl--;
@@ -229,18 +357,20 @@ function dynamic(litFrequency, distFrequency) {
     }
     while (run-- > 0) push(size, 0, 0);
   }
-  if (count.reduce((total, frequency) => total + Number(frequency !== 0), 0) === 1) {
-    count[count[0] ? 1 : 0] = 1;
+  let header = fitHeader(encoded, count);
+  if (polish) {
+    const alternative = improveHeader(sizes, header.cl);
+    if (alternative.cost < header.cost) {
+      header = alternative;
+      const next = improveHeader(sizes, header.cl);
+      if (next.cost < header.cost) header = next;
+    }
   }
-  const cl = tree(count, 7);
-  let nc = 19;
-  while (nc > 4 && cl[clOrder[nc - 1]] === 0) nc--;
-  let cost = 17 + nc * 3;
-  for (const [symbol, , bits] of encoded) cost += cl[symbol] + bits;
+  let { cost } = header;
   for (let i = 0; i < lit.length; i++) cost += lit[i] * litFrequency[i];
   for (let i = 0; i < dist.length; i++) cost += (dist[i] + distExtra(i)) * distFrequency[i];
   for (let i = 0; i < lengthExtra.length; i++) cost += lengthExtra[i] * litFrequency[257 + i];
-  return { lit, dist, nl, nd, nc, cl, encoded, cost };
+  return { ...header, lit, dist, nl, nd, cost };
 }
 
 function prices(frequency, fallback) {
@@ -248,12 +378,12 @@ function prices(frequency, fallback) {
   return Uint8Array.from(frequency, (f) => f ? Math.round(4 * Math.max(1, Math.log2(total / f))) : fallback);
 }
 
-function parse(data, matches, blocks) {
-  const { lengths, distances } = matches;
+function parse(data, matches, blocks, channels) {
+  const { offsets, pages, run } = matches;
   const n = data.length;
   const cost = scratch('cost', Uint32Array, n + 1);
   const chosen = scratch('chosen', Uint16Array, n);
-  const chosenFar = scratch('chosenFar', Uint8Array, n);
+  const chosenDistance = scratch('chosenDistance', Uint16Array, n);
   const out = [];
   for (const { start, end, lit, dist, literalPrices, distancePrices } of blocks) {
     const literalCost = literalPrices ?? Uint8Array.from(lit, (v) => (v || 13) * 4);
@@ -265,15 +395,25 @@ function parse(data, matches, blocks) {
     for (let p = end - 1; p >= start; p--) {
       let best = cost[p + 1] + literalCost[data[p]];
       let bestLength = 1;
-      let far = 0;
+      let distance = 0;
       const remaining = end - p;
       let covered = 2;
       let cheapest = Infinity;
-      for (let k = 0; k < matchBuckets; k++) {
-        const at = p + k * n;
-        const max = Math.min(lengths[at], remaining);
-        if (max < 3) continue;
-        const d = dc[distances[at]];
+      for (let at = offsets[p]; at < offsets[p + 1]; at++) {
+        const match = pages[at >>> pageShift][at & pageMask];
+        const max = Math.min(match >>> 16, remaining);
+        const candidateDistance = match & 65535;
+        const d = dc[candidateDistance];
+        if (candidateDistance <= channels && max === 258 && remaining >= 516) {
+          const next = offsets[p + 258];
+          const repeated = candidateDistance === 1 ? run[p + 258] === 258 && run[p] === 258
+            : next < offsets[p + 259] && pages[next >>> pageShift][next & pageMask] === match;
+          if (repeated) {
+            const c = cost[p + 258] + lc[258] + d;
+            if (c < best) { best = c; bestLength = 258; distance = candidateDistance; }
+            break;
+          }
+        }
         const startLength = d >= cheapest ? covered + 1 : 3;
         if (max < startLength) continue;
         if (d <= cheapest) {
@@ -296,12 +436,12 @@ function parse(data, matches, blocks) {
             l = cost[p + a] < cost[p + b] ? a : b;
           }
           const c = cost[p + l] + lc[low] + d;
-          if (c < best) { best = c; bestLength = l; far = k; }
+          if (c < best) { best = c; bestLength = l; distance = candidateDistance; }
         }
       }
       cost[p] = best;
       chosen[p] = bestLength;
-      chosenFar[p] = far;
+      chosenDistance[p] = distance;
       const slot = p & 511;
       minima[slot] = cost[p] < cost[p + 1] ? 0 : 1;
       for (let lg = 1; lg < 5; lg++) {
@@ -315,15 +455,14 @@ function parse(data, matches, blocks) {
     }
     for (let p = start; p < end;) {
       const m = chosen[p];
-      out.push(m === 1 ? data[p] : (m << 16) | distances[p + chosenFar[p] * n]);
+      out.push(m === 1 ? data[p] : (m << 16) | chosenDistance[p]);
       p += m;
     }
   }
   return out;
 }
 
-function split(tokens) {
-  const window = 1024;
+function split(tokens, window = 1024) {
   const windows = Math.ceil(tokens.length / window);
   const segments = [];
   const offsets = new Uint32Array(windows + 1);
@@ -355,10 +494,12 @@ function split(tokens) {
     const lf = new Uint32Array(286);
     const df = new Uint32Array(30);
     lf[256] = 1;
-    for (let end = start + 1; end <= Math.min(windows, start + 20); end++) {
+    const limit = Math.min(windows, start + Math.ceil(20480 / window));
+    for (let end = start + 1; end <= limit; end++) {
       const { litFreq, distFreq } = segments[end - 1];
       for (let k = 0; k < lf.length; k++) lf[k] += litFreq[k];
       for (let k = 0; k < df.length; k++) df[k] += distFreq[k];
+      if (end !== windows && end - start > 12 && (end - start) % 3 !== 0) continue;
       const model = dynamic(lf, df);
       const size = cost[start] + model.cost;
       if (size < cost[end]) {
@@ -443,36 +584,64 @@ function pack(data, tokens, blocks) {
   return out.subarray(0, at + 4);
 }
 
-function greedy(data, { lengths, distances }) {
+function polishBlocks(tokens, blocks) {
+  return blocks.map(({ low, high, ...block }) => {
+    const lf = new Uint32Array(286);
+    const df = new Uint32Array(30);
+    lf[256] = 1;
+    for (let i = low; i < high; i++) {
+      const token = tokens[i];
+      if (token < 256) lf[token]++;
+      else {
+        lf[257 + lengthCode[token >>> 16]]++;
+        df[distanceCode[token & 65535]]++;
+      }
+    }
+    const plain = dynamic(lf, df, 1);
+    const smoothed = dynamic(lf, df, 2);
+    const model = plain.cost <= smoothed.cost ? plain : smoothed;
+    return { low, high, ...block, ...model };
+  });
+}
+
+function greedy(data, { offsets, pages }) {
   const out = [];
   const n = data.length;
   for (let p = 0; p < n;) {
-    let at = p;
-    for (let k = 1; k < matchBuckets; k++) {
-      const next = p + k * n;
-      if (lengths[next] > lengths[at] + 2) at = next;
+    let chosen = 0;
+    for (let at = offsets[p]; at < offsets[p + 1]; at++) {
+      const match = pages[at >>> pageShift][at & pageMask];
+      if ((match >>> 16) > (chosen >>> 16) + 2) chosen = match;
     }
-    const l = lengths[at];
-    if (l < 3 || (l <= 9 && lengths[p + 1] > l + 2) || (l === 3 && distances[at] > 2048)) {
+    const l = chosen >>> 16;
+    const next = offsets[p + 1];
+    const lazy = l <= 9 && p + 1 < n && next < offsets[p + 2] && pages[next >>> pageShift][next & pageMask] >>> 16 > l + 2;
+    if (l < 3 || lazy || (l === 3 && (chosen & 65535) > 2048)) {
       out.push(data[p++]);
     } else {
-      out.push((l << 16) | distances[at]);
+      out.push(chosen);
       p += l;
     }
   }
   return out;
 }
 
-export function optimizeDeflate(data, pitch = 0, rounds = 2) {
-  const matches = matchTable(data, pitch);
+export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1) {
+  const matches = matchTable(data, pitch, channels);
   const initial = greedy(data, matches);
   let blocks = split(initial);
   let best = pack(data, initial, blocks);
   for (let i = 0; i < rounds; i++) {
-    const tokens = parse(data, matches, blocks);
+    const tokens = parse(data, matches, blocks, channels);
     blocks = split(tokens);
     const stream = pack(data, tokens, blocks);
     if (best.length > stream.length) best = stream;
+    if (i === rounds - 1) {
+      const finer = split(tokens, 576);
+      const polished = polishBlocks(tokens, finer);
+      const alternative = pack(data, tokens, polished);
+      if (best.length > alternative.length) best = alternative;
+    }
   }
   return best;
 }

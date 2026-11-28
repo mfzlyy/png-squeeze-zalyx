@@ -273,8 +273,95 @@ function mixRows(alternatives, pitch, height, band, lookahead = 0) {
   return mixed;
 }
 
+function planRows(choices, pitch, height) {
+  const band = Math.max(12, Math.ceil(32768 / pitch));
+  const count = Math.ceil(height / band);
+  const n = choices.length;
+  const previous = new Uint8Array(n * count);
+  let costs = new Float64Array(n);
+  for (let g = 0; g < count; g++) {
+    const start = g * band * pitch;
+    const end = Math.min(height, (g + 1) * band) * pitch;
+    const next = new Float64Array(n).fill(Infinity);
+    for (let state = 0; state < n; state++) {
+      const raw = choices[state].subarray(start, end);
+      for (let prior = 0; prior < (g ? n : 1); prior++) {
+        const dictionary = choices[prior].subarray(Math.max(0, start - 32768), start);
+        const cost = costs[prior] + deflateRawSync(raw, { level: 3, memLevel: 6, dictionary }).length;
+        if (cost < next[state]) {
+          next[state] = cost;
+          previous[g * n + state] = prior;
+        }
+      }
+    }
+    costs = next;
+  }
+  const selected = Buffer.allocUnsafe(pitch * height);
+  let state = costs.indexOf(Math.min(...costs));
+  for (let g = count - 1; g >= 0; g--) {
+    const start = g * band * pitch;
+    const end = Math.min(height, (g + 1) * band) * pitch;
+    selected.set(choices[state].subarray(start, end), start);
+    state = previous[g * n + state];
+  }
+  return selected;
+}
+
+function chooseRowPath(filters, pitch, height) {
+  const states = 5;
+  const backtrack = new Uint8Array(height * states);
+  let scores = new Float64Array(states);
+  for (let row = 0; row < height; row++) {
+    const at = row * pitch;
+    const next = new Float64Array(states);
+    const min = Math.min(...scores);
+    const prior = scores.indexOf(min);
+    for (let f = 0; f < states; f++) {
+      const data = filters[f];
+      const dictionary = data.subarray(Math.max(0, at - 8192), at);
+      const bits = deflateRawSync(data.subarray(at, at + pitch), { level: 3, memLevel: 5, dictionary }).length;
+      const switchCost = min + 5 + bits * 0.06;
+      const sameCost = scores[f];
+      next[f] = Math.min(switchCost, sameCost) + bits;
+      backtrack[row * states + f] = sameCost <= switchCost ? f : prior;
+    }
+    scores = next;
+  }
+  let f = scores.indexOf(Math.min(...scores));
+  const raw = Buffer.allocUnsafe(pitch * height);
+  for (let row = height - 1; row >= 0; row--) {
+    const at = row * pitch;
+    raw.set(filters[f].subarray(at, at + pitch), at);
+    f = backtrack[row * states + f];
+  }
+  return raw;
+}
+
+function withOpaqueAlpha(raw, width, height, channels) {
+  const pitch = width * channels + 1;
+  const enlarged = Buffer.allocUnsafe(height * (width * (channels + 1) + 1));
+  let at = 0;
+  for (let y = 0; y < height; y++) {
+    const row = y * pitch;
+    const filter = raw[row];
+    enlarged[at++] = filter;
+    for (let x = 0, offset = row + 1; x < width; x++) {
+      enlarged[at++] = raw[offset++];
+      if (channels === 3) {
+        enlarged[at++] = raw[offset++];
+        enlarged[at++] = raw[offset++];
+      }
+      enlarged[at++] =
+        filter === 0 || (filter === 1 && x === 0) || (filter === 2 && y === 0) ||
+        (x === 0 && y === 0) ? 255 : filter === 3 && (x === 0 || y === 0) ? 128 : 0;
+    }
+  }
+  return enlarged;
+}
+
 function squeeze({ width, height, rgba }) {
   const screened = [];
+  let unfilteredPalette;
   for (const form of colorForms(rgba, width)) {
     const extra = (form.palette ? form.palette.length + 12 : 0) +
       (form.transparency ? form.transparency.length + 12 : 0);
@@ -286,29 +373,52 @@ function squeeze({ width, height, rgba }) {
         raw, bytes: deflateSync(raw, { level: 4, memLevel: 8 }).length,
       })).sort((a, b) => a.bytes - b.bytes).slice(0, 5).map((x) => x.raw);
       mixed.push(mixRows(base, pitch, height, 9, 4));
+      mixed.push(planRows([filters[0], filters[2], filters[4], filters[8], mixed[0]], pitch, height));
+      if (form.bpp > 1) mixed.push(chooseRowPath(filters, pitch, height));
     }
     filters.push(...mixed);
     for (const raw of filters) {
       if (screened.some((s) => s.form === form && s.raw.equals(raw))) continue;
       const stream = deflateSync(raw, { level: 6, memLevel: 8 });
-      screened.push({ form, raw, stream, extra });
+      const candidate = { form, raw, stream, extra };
+      if (form.type === 3 && raw === filters[0] &&
+          (!unfilteredPalette || stream.length + extra < unfilteredPalette.stream.length + unfilteredPalette.extra)) {
+        unfilteredPalette = candidate;
+      }
+      screened.push(candidate);
       screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
       if (screened.length > 5) screened.pop();
     }
   }
+  const direct = screened.find((s) => (s.form.type === 0 || s.form.type === 2) && !s.form.transparency);
+  if (direct) {
+    const form = { type: direct.form.type === 0 ? 4 : 6, bpp: direct.form.bpp + 1 };
+    const raw = withOpaqueAlpha(direct.raw, width, height, direct.form.bpp);
+    const stream = deflateSync(raw, { level: 6, memLevel: 8 });
+    screened.push({ form, raw, stream, extra: 0 });
+    screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
+    screened.pop();
+  }
   let winner = screened[0];
-  for (const candidate of screened) {
-    for (const strategy of [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED]) {
-      const stream = deflateSync(candidate.raw, { level: 9, memLevel: 9, strategy });
+  for (const [index, candidate] of screened.entries()) {
+    const strategies = index < 2 ? [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED] : [constants.Z_DEFAULT_STRATEGY];
+    for (const strategy of strategies) {
+      const stream = deflateSync(candidate.raw, { level: index < 3 ? 9 : 7, memLevel: 9, strategy });
       if (stream.length < candidate.stream.length) candidate.stream = stream;
     }
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }
   screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
   const zlibSize = winner.stream.length + winner.extra;
-  for (const [index, candidate] of screened.entries()) {
-    if (index > 1 || (index > 0 && candidate.stream.length + candidate.extra > zlibSize * 1.045)) break;
-    const optimized = optimizeDeflate(candidate.raw, width * candidate.form.bpp + 1, index ? 1 : 2);
+  const finalists = screened.slice(0, 2).filter((candidate, index) =>
+    !index || candidate.stream.length + candidate.extra <= zlibSize * 1.045);
+  if (unfilteredPalette && winner.form.type === 3 && !finalists.includes(unfilteredPalette)) {
+    finalists.push(unfilteredPalette);
+  }
+  for (const [index, candidate] of finalists.entries()) {
+    const pitch = width * candidate.form.bpp + 1;
+    const rounds = index === 0 || candidate === unfilteredPalette ? 2 : 1;
+    const optimized = optimizeDeflate(candidate.raw, pitch, rounds, candidate.form.bpp);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }
