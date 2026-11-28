@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { deflateSync, inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
 import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
+import { findMatchesWasm } from './src/wasm-matches.ts';
 import { filtered } from './src/filters.ts';
 import { ihdr, pngFile, readPng } from './src/png.ts';
 import { squeezePalette } from './palette.ts';
@@ -35,10 +36,41 @@ test('binary-tree working buffers preserve the full match window and can be reus
   const small = raw.subarray(27, 435);
   assert.deepEqual(inflateSync(compress(small)), Buffer.from(small));
   assert.deepEqual(compress(raw), stream);
-  const workspace = { start: new Int32Array(0), len: new Uint16Array(0), dist: new Uint16Array(0) };
-  for (const data of [raw, small, raw]) {
-    const cached = findMatchesBT(data, options.depth, options.nice, workspace);
-    assert.deepEqual(deflateOptimal(data, options, cached), compress(data));
+});
+
+test('WebAssembly binary-tree matches equal the JS reference', () => {
+  const wide = noise(100000);
+  wide.copyWithin(65536, 32768, 33026);
+  const raw = Buffer.concat([noise(700), Buffer.alloc(1200, 17), wide, wide]);
+  const motif = Buffer.from('abcdaacabcbaabcdab').toString('hex');
+  const offset = Buffer.concat([Buffer.from([77]), Buffer.from(motif.repeat(6000), 'hex')]).subarray(1);
+  for (const data of [new Uint8Array(0), raw, raw.subarray(0, 2), offset, raw]) {
+    for (const depth of [12, 72, 128]) assert.deepEqual(findMatchesWasm(data, depth), findMatchesBT(data, depth, 258));
+  }
+});
+
+test('WebAssembly parser produces the same streams as the JS parser', () => {
+  const motifs = Buffer.from('a'.repeat(413) + 'bcdef'.repeat(47));
+  const raw = Buffer.concat([motifs, noise(23000), motifs, noise(2000), Buffer.alloc(1600), motifs]);
+  const options = { depth: 128, nice: 258, passes: 4, blockPasses: 2, maxBlocks: 16, reps: 4 };
+  for (const data of [raw, raw.subarray(27, 225), raw.subarray(401, 4600), raw]) {
+    const matches = findMatchesWasm(data, options.depth);
+    const expected = deflateOptimal(data, options, matches);
+    const stream = deflateOptimal(data, { ...options, wasm: true }, matches);
+    assert.deepEqual(stream, expected);
+    assert.deepEqual(inflateSync(stream), data);
+    const borrowed = findMatchesWasm(data, options.depth, true);
+    assert.deepEqual(deflateOptimal(data, { ...options, wasm: true }, borrowed), expected);
+  }
+});
+
+test('WebAssembly palette parser preserves optimizations and exact repeat passes', () => {
+  const motif = noise(301);
+  const data = Buffer.concat([Buffer.alloc(681, 23), ...Array(200).fill(motif), noise(1300)]);
+  for (const raw of [data, data.subarray(11, 514), data]) {
+    const stream = optimizeDeflate(raw, 301, 3, 1, true);
+    assert.deepEqual(stream, optimizeDeflate(raw, 301, 3, 1, true, false));
+    assert.deepEqual(inflateSync(stream), raw);
   }
 });
 

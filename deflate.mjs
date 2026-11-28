@@ -1,4 +1,5 @@
 import { deflateRawSync } from 'node:zlib';
+import { paletteParser } from './src/wasm-palette.ts';
 
 const lengthBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const lengthExtra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
@@ -458,11 +459,14 @@ function frequentMatches(data, tokens, channels) {
   return distances;
 }
 
-function parse(data, matches, blocks, channels, repeats, exact) {
+const parseCodes = { distanceCode, lengthCode, lengthBase, lengthEnd };
+
+function parse(data, matches, blocks, channels, repeats, exact, useWasm) {
   const { offsets, pages, run } = matches;
   const n = data.length;
-  const cost = scratch('cost', Uint32Array, n + 1);
-  const chosen = scratch('chosen', Uint32Array, n);
+  const wasm = useWasm ? paletteParser(data, matches, repeats, parseCodes) : null;
+  const cost = wasm ? null : scratch('cost', Uint32Array, n + 1);
+  const chosen = wasm ? null : scratch('chosen', Uint32Array, n);
   const minima = new Uint32Array(512 * 5);
   const numRepeats = repeats?.length ?? 0;
   const out = [];
@@ -471,6 +475,15 @@ function parse(data, matches, blocks, channels, repeats, exact) {
     const matchCost = exact ? Uint8Array.from(dist, (v, k) => v ? v * 4 : distancePrices[k]) : distancePrices;
     const lc = Uint8Array.from(lengthExtra, (extra, code) => literalCost[257 + code] + 4 * extra);
     const dc = distExtras.map((extra, code) => matchCost[code] + 4 * extra);
+    if (wasm) {
+      const tokens = wasm(start, end, channels, literalCost, lc, dc);
+      for (let p = start; p < end;) {
+        const token = tokens[p];
+        out.push(token);
+        p += token < 256 ? 1 : token >>> 16;
+      }
+      continue;
+    }
     cost[end] = 0;
     for (let p = end - 1; p >= start; p--) {
       let best = cost[p + 1] + literalCost[data[p]];
@@ -762,14 +775,14 @@ function greedy(data, { offsets, pages }) {
   return out;
 }
 
-export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep = rounds >= 3) {
+export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep = rounds >= 3, useWasm = true) {
   const matches = matchTable(data, pitch, channels, deep);
   const initial = greedy(data, matches);
   let blocks = split(initial);
   let best = pack(data, initial, blocks);
   let repeats = null;
   for (let i = 0; i < rounds; i++) {
-    const tokens = parse(data, matches, blocks, channels, repeats, deep && i >= 2 && i % 2 === 0);
+    const tokens = parse(data, matches, blocks, channels, repeats, deep && i >= 2 && i % 2 === 0, useWasm);
     if (deep && i === 1 && rounds > 2) repeats = frequentMatches(data, tokens, channels);
     blocks = split(tokens, deep && i >= 1 ? 768 : 1024);
     const stream = pack(data, tokens, blocks);

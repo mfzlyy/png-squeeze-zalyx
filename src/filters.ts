@@ -23,8 +23,7 @@ function entropyOf(row: Uint8Array, start: number, hist: Uint32Array): number {
 }
 
 function filterBands(form: Form, stride: number, height: number, raw: Uint8Array, context: number): Uint8Array {
-  const pitch = stride + 1;
-  const bandRows = 16;
+  const pitch = stride + 1, bandRows = 16;
   const { samples, bpp } = form;
   const scratch = new Uint8Array(bandRows * pitch);
   for (let y = 0; y < height; y += bandRows) {

@@ -11,6 +11,7 @@
 //      the repeat codes 16, 17 and 18.
 // Everything is counted work, no clock: the same input always gives the same stream.
 import { adler32 } from './png.ts';
+import { parseChoicesWasm } from './wasm-parse.ts';
 
 const WSIZE = 32768;
 const MAXLEN = 258;
@@ -39,8 +40,6 @@ for (let c = 0; c < 30; c++) {
 // ---------------------------------------------------------------------------------------------- match finding
 
 export type Matches = { mStart: Int32Array; mLen: Uint16Array; mDist: Uint16Array; reps?: number[] };
-/** Match arrays backed by a workspace are valid until its next use. */
-export type MatchWorkspace = { start: Int32Array; len: Uint16Array; dist: Uint16Array };
 /** The longest prefix of a popular distance's run tried at every length. */
 const REP_SHORT = 12;
 /** A popular distance's run this long is tried at its full length alone. */
@@ -121,7 +120,7 @@ let btRuns = new Uint16Array(0);
  * root, so walking down from the root meets ever longer matches. Each position's list holds the matches of strictly
  * increasing length found on the way (each at the first, most recent, node reaching that length).
  */
-export function findMatchesBT(data: Uint8Array, depth: number, _nice: number, workspace?: MatchWorkspace): Matches {
+export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): Matches {
   // The tree splices a node out only where two strings agree on the longest length a match can have, so its order
   // stays exact and every length it reports is real: a shorter `nice` would break that, so it is fixed at MAXLEN.
   const nice = MAXLEN;
@@ -129,11 +128,10 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number, wo
   const HBITS = 17;
   const head = new Int32Array(1 << HBITS).fill(-1);
   const child = new Int32Array(2 * Math.min(n, BT_MASK + 1));
-  const mStart = workspace && workspace.start.length > n ? workspace.start.subarray(0, n + 1) : new Int32Array(n + 1);
+  const mStart = new Int32Array(n + 1);
   let cap = Math.max(1024, n >>> 1);
-  if (workspace && workspace.len.length >= cap) cap = workspace.len.length;
-  let mLen = workspace && workspace.len.length === cap ? workspace.len : new Uint16Array(cap);
-  let mDist = workspace && workspace.dist.length === cap ? workspace.dist : new Uint16Array(cap);
+  let mLen = new Uint16Array(cap);
+  let mDist = new Uint16Array(cap);
   let k = 0;
   // trees by 4-byte prefix; a 3-byte table gives the nearest length-3 match
   const words = new DataView(data.buffer, data.byteOffset, n);
@@ -249,11 +247,6 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number, wo
     i++;
   }
   mStart[n] = k;
-  if (workspace) {
-    if (workspace.start.length <= n) workspace.start = mStart;
-    workspace.len = mLen;
-    workspace.dist = mDist;
-  }
   return { mStart, mLen: mLen.subarray(0, k), mDist: mDist.subarray(0, k) };
 }
 
@@ -295,8 +288,8 @@ function firstModel(data: Uint8Array, a: number, b: number): Model {
 
 type Parse = { len: Uint16Array; dist: Uint16Array; count: number }; // tokens in order: len 1 = literal
 
-/** Shortest path over [a, b) under `model`. Returns tokens. */
-function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: Model, cost: Float64Array, chosenLen: Uint16Array, chosenDist: Uint16Array): Parse {
+/** Shortest path over [a, b) under `model`. */
+function parseChoices(data: Uint8Array, a: number, b: number, M: Matches, model: Model, cost: Float64Array, chosenLen: Uint16Array, chosenDist: Uint16Array): void {
   const n = b - a;
   cost.fill(Infinity);
   cost[0] = 0;
@@ -352,7 +345,16 @@ function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: M
       }
     }
   }
-  // walk back
+}
+
+function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: Model,
+  cost: Float64Array, chosenLen: Uint16Array, chosenDist: Uint16Array, wasm: boolean): Parse {
+  if (wasm) {
+    const choices = parseChoicesWasm(data, a, b, M, model, DIST_CODE);
+    chosenLen = choices.len;
+    chosenDist = choices.dist;
+  } else parseChoices(data, a, b, M, model, cost, chosenLen, chosenDist);
+  const n = b - a;
   let count = 0;
   for (let j = n; j > 0; j -= chosenLen[j]) count++;
   const len = new Uint16Array(count), dist = new Uint16Array(count);
@@ -621,14 +623,14 @@ function writeBlock(w: BitWriter, data: Uint8Array, a: number, p: Parse, t0: num
 
 // ---------------------------------------------------------------------------------------------- driver
 
-export type Options = { depth: number; nice: number; passes: number; blockPasses: number; maxBlocks: number; reps: number };
+export type Options = { depth: number; nice: number; passes: number; blockPasses: number; maxBlocks: number; reps: number; wasm?: boolean };
 
 function bitsOfParse(data: Uint8Array, a: number, p: Parse): number {
   return blockBits(statsOf(data, a, p));
 }
 
 /** Iterated optimal parse of [a, b): the cheapest of `passes` model refinements. */
-function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: number, start: Model | Parse, buf: { cost: Float64Array; cl: Uint16Array; cd: Uint16Array }): { p: Parse; bits: number } {
+function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: number, start: Model | Parse, buf: { cost: Float64Array; cl: Uint16Array; cd: Uint16Array }, wasm = false): { p: Parse; bits: number } {
   let best: { p: Parse; bits: number } | null = null;
   let model: Model;
   if ('count' in start) {
@@ -637,7 +639,7 @@ function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: numb
     model = modelOf(st);
   } else model = start;
   for (let it = 0; it < passes; it++) {
-    const p = parseRange(data, a, b, M, model, buf.cost, buf.cl, buf.cd);
+    const p = parseRange(data, a, b, M, model, buf.cost, buf.cl, buf.cd, wasm);
     const st = statsOf(data, a, p);
     const bits = blockBits(st);
     if (!best || bits < best.bits) {
@@ -731,13 +733,13 @@ const parseBuf = { cost: new Float64Array(COST_MASK + 1), cl: new Uint16Array(0)
 export function deflateOptimal(data: Uint8Array, o: Options, M: Matches = findMatches(data, o.depth, o.nice)): Uint8Array {
   const n = data.length;
   const buf = parseBuf;
-  if (buf.cl.length <= n) {
+  if (!o.wasm && buf.cl.length <= n) {
     buf.cl = new Uint16Array(n + 1);
     buf.cd = new Uint16Array(n + 1);
   }
   const greedy = greedyParse(data, 0, n, M);
   if (o.reps > 0 && !M.reps) M.reps = popularDistances(greedy, o.reps);
-  const whole = refine(data, 0, n, M, o.passes, greedy, buf);
+  const whole = refine(data, 0, n, M, o.passes, greedy, buf, o.wasm);
   const cuts = o.maxBlocks > 1 ? splitTokens(data, 0, whole.p, o.maxBlocks) : [];
   const bounds = [0, ...cuts, n];
   const w = new BitWriter(Math.max(1024, n >>> 2));
@@ -749,7 +751,7 @@ export function deflateOptimal(data: Uint8Array, o: Options, M: Matches = findMa
       const sub = sliceParse(whole.p, a, b);
       const start = modelOf(statsOf(data, a, sub));
       const local = o.reps ? popularDistances(sub, o.reps) : [];
-      const r = refine(data, a, b, { ...M, reps: local }, o.blockPasses, start, buf);
+      const r = refine(data, a, b, { ...M, reps: local }, o.blockPasses, start, buf, o.wasm);
       p = bitsOfParse(data, a, sub) <= r.bits ? sub : r.p;
     } else p = bounds.length > 2 ? sliceParse(whole.p, a, b) : whole.p;
     writeBlock(w, data, a, p, 0, p.count, j + 2 === bounds.length);
