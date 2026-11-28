@@ -25,10 +25,11 @@ function zlibOf(data: Uint8Array, level: number, strategy = constants.Z_DEFAULT_
   return new Uint8Array(z.buffer, z.byteOffset, z.length);
 }
 
-type Cand = { form: Form; choice: Choice; data: Uint8Array; z: Uint8Array; bytes: number };
+type Cand = { form: Form; choice: Choice; data: Uint8Array; z: Uint8Array; bytes: number; slot: number };
 
 /** How many of zlib's best candidates, and how far behind its best, a light optimal deflate weighs. */
 const FINALISTS = 2;
+const filterBuffers = Array.from({ length: FINALISTS + 1 }, () => new Uint8Array(0));
 const FINAL_SPREAD = 0.005;
 const LIGHT: Options = { depth: 0, nice: 0, passes: 2, blockPasses: 0, maxBlocks: 8, reps: 2 }; // parses the heavy matches
 /** The winner's deflate. */
@@ -54,11 +55,14 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
       ? [0, 2, 'minsum', 'brute']
       : form.colourType === 3 ? [0] : [0, 'minsum', 'entropy', 'brute'];
     for (const choice of choices) {
-      const data = filtered(form, width, height, choice);
+      const slot = filterBuffers.findIndex((_, i) => !cands.some((c) => c.slot === i));
+      const size = height * (width * form.bpp + 1);
+      if (filterBuffers[slot].length < size) filterBuffers[slot] = new Uint8Array(size);
+      const data = filtered(form, width, height, choice, filterBuffers[slot]);
       const z = zlibOf(data, SCREEN_LEVEL);
       const bytes = z.length + chunkCost(form);
       if (VERBOSE) console.error(`  ${form.name} ${choice}: ${bytes}`);
-      cands.push({ form, choice, data, z, bytes });
+      cands.push({ form, choice, data, z, bytes, slot });
       // only the finalists are ever used: keep the best few (a stable sort, so a tie keeps the earlier)
       cands.sort((x, y) => x.bytes - y.bytes);
       if (cands.length > FINALISTS) cands.length = FINALISTS;
@@ -99,7 +103,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
 }
 
 for (const id of readdirSync(I).sort()) {
-  const { width, height, rgba } = readPng(new Uint8Array(readFileSync(join(I, id, 'image.png'))));
+  const { width, height, rgba } = readPng(readFileSync(join(I, id, 'image.png')));
   if (VERBOSE) console.error(id);
   const png = squeeze(rgba, width, height);
   mkdirSync(join(O, id), { recursive: true });

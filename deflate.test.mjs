@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { inflateSync } from 'node:zlib';
 import * as deflate from './deflate.mjs';
 import { deflateOptimal, findMatchesBT } from './src/deflate.ts';
+import { filtered } from './src/filters.ts';
 import { readPng } from './src/png.ts';
 import { squeezePalette } from './palette.ts';
 
@@ -16,6 +17,35 @@ test('binary-tree optimal encoding preserves runs and mixed literals determinist
   const stream = compress();
   assert.deepEqual(inflateSync(stream), raw);
   assert.deepEqual(compress(), stream);
+});
+
+test('binary-tree working buffers preserve the full match window and can be reused across sizes', () => {
+  const raw = noise(100000);
+  raw.copyWithin(65536, 32768, 33026);
+  const options = { depth: 128, nice: 258, passes: 4, blockPasses: 2, maxBlocks: 16, reps: 4 };
+  const compress = (data) => {
+    const matches = findMatchesBT(data, options.depth, options.nice);
+    return deflateOptimal(data, options, matches);
+  };
+  const matches = findMatchesBT(raw, options.depth, options.nice);
+  const lastWindowStart = 65536;
+  assert.ok(matches.mDist.subarray(matches.mStart[lastWindowStart], matches.mStart[lastWindowStart + 1]).includes(32768));
+  const stream = compress(raw);
+  assert.deepEqual(inflateSync(stream), raw);
+  const small = raw.subarray(27, 435);
+  assert.deepEqual(inflateSync(compress(small)), Buffer.from(small));
+  assert.deepEqual(compress(raw), stream);
+});
+
+test('filter screening overwrites scratch left by the previous candidate', () => {
+  const form = { bpp: 1, colourType: 0, samples: noise(384) };
+  const scratch = new Uint8Array(512).fill(255);
+  for (const choice of [0, 'minsum', 'entropy', 'brute']) {
+    const clean = filtered(form, 32, 12, choice, new Uint8Array(512));
+    const reused = filtered(form, 32, 12, choice, scratch);
+    assert.deepEqual(reused, clean);
+    assert.equal(scratch[396], 255);
+  }
 });
 
 test('palette ordering preserves RGB values of fully transparent pixels', () => {

@@ -91,7 +91,7 @@ export function readPng(bytes: Uint8Array): { width: number; height: number; rgb
     else if (type === 'IEND') break;
     p += 12 + len;
   }
-  const raw = new Uint8Array(inflateSync(Buffer.concat(idat)));
+  const raw = inflateSync(idat.length === 1 ? idat[0] : Buffer.concat(idat));
   const ch = CHANNELS[ct];
   const stride = width * ch;
   const samples = new Uint8Array(stride * height);

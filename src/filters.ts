@@ -23,10 +23,10 @@ function entropyOf(row: Uint8Array, start: number, hist: Uint32Array): number {
 }
 
 /** The filtered image (each row behind its filter byte) for one choice. */
-export function filtered(form: Form, width: number, height: number, choice: Choice, context = 32768, level = 3): Uint8Array {
+export function filtered(form: Form, width: number, height: number, choice: Choice, scratch: Uint8Array, context = 32768, level = 3): Uint8Array {
   const bpp = form.bpp;
   const stride = width * bpp;
-  const raw = new Uint8Array(height * (stride + 1));
+  const raw = scratch.subarray(0, height * (stride + 1));
   const s = form.samples;
   const trial = Array.from({ length: 5 }, (_, t) => {
     const r = new Uint8Array(stride + 1);

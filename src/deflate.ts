@@ -14,6 +14,8 @@ import { adler32 } from './png.ts';
 
 const WSIZE = 32768;
 const MAXLEN = 258;
+const BT_MASK = 2 * WSIZE - 1;
+const COST_MASK = 511;
 
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 const LEN_XB = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
@@ -36,22 +38,11 @@ for (let c = 0; c < 30; c++) {
 
 // ---------------------------------------------------------------------------------------------- match finding
 
-export type Matches = { mStart: Int32Array; mLen: Uint16Array; mDist: Uint16Array; reps?: Rep[] };
-/** A popular distance and, at each position, how many bytes match at that distance (capped at 65535). */
-type Rep = { d: number; run: Uint16Array; start: number };
+export type Matches = { mStart: Int32Array; mLen: Uint16Array; mDist: Uint16Array; reps?: number[] };
 /** The longest prefix of a popular distance's run tried at every length. */
 const REP_SHORT = 12;
 /** A popular distance's run this long is tried at its full length alone. */
 const REP_LONG = 64;
-
-function repOf(data: Uint8Array, d: number, start = 0, end = data.length): Rep {
-  const n = end - start;
-  const run = new Uint16Array(n + 1);
-  for (let i = end - 1, j = n - 1; i >= Math.max(start, d); i--, j--) {
-    if (data[i] === data[i - d]) { const r = run[j + 1] + 1; run[j] = r > 65535 ? 65535 : r; }
-  }
-  return { d, run, start };
-}
 
 /** The `k` distances a parse uses most. */
 function popularDistances(p: { len: Uint16Array; dist: Uint16Array; count: number }, k: number): number[] {
@@ -121,6 +112,8 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
   return { mStart, mLen: mLen.subarray(0, k), mDist: mDist.subarray(0, k) };
 }
 
+let btRuns = new Uint16Array(0);
+
 /**
  * Binary-tree match finder: positions sharing a 3-byte hash form a tree ordered by their suffixes, the newest at the
  * root, so walking down from the root meets ever longer matches. Each position's list holds the matches of strictly
@@ -133,21 +126,22 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): M
   const n = data.length;
   const HBITS = 17;
   const head = new Int32Array(1 << HBITS).fill(-1);
-  const child = new Int32Array(2 * n);
+  const child = new Int32Array(2 * Math.min(n, BT_MASK + 1));
   const mStart = new Int32Array(n + 1);
   let cap = Math.max(1024, n >>> 1);
   let mLen = new Uint16Array(cap);
   let mDist = new Uint16Array(cap);
   let k = 0;
   // trees by 4-byte prefix; a 3-byte table gives the nearest length-3 match
-  const hashAt = (i: number) => (Math.imul((data[i] << 24) | (data[i + 1] << 16) | (data[i + 2] << 8) | data[i + 3], 0x9e3779b1) >>> (32 - HBITS));
+  const words = new DataView(data.buffer, data.byteOffset, n);
+  const hashAt = (i: number) => Math.imul(words.getUint32(i), 0x9e3779b1) >>> (32 - HBITS);
   const H3 = 15;
   const head3 = new Int32Array(1 << H3).fill(-1);
   const hash3At = (i: number) => (Math.imul((data[i] << 16) | (data[i + 1] << 8) | data[i + 2], 0x9e3779b1) >>> (32 - H3));
-  const words = new Uint32Array(n + 1);
-  const runs = new Uint16Array(n + 1);
+  if (btRuns.length <= n) btRuns = new Uint16Array(n + 1);
+  const runs = btRuns;
+  runs[n] = 0;
   for (let i = n - 1; i >= 0; i--) {
-    words[i] = (words[i + 1] << 8) | data[i];
     runs[i] = data[i] === data[i + 1] ? Math.min(MAXLEN, runs[i + 1] + 1) : 1;
   }
   let visits = 12 * n;
@@ -174,24 +168,25 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): M
     const h = hashAt(i);
     let node = head[h];
     head[h] = i;
-    let ltSlot = 2 * i, gtSlot = 2 * i + 1; // where the next smaller / greater node is hung
+    let ltSlot = 2 * (i & BT_MASK), gtSlot = ltSlot + 1;
     const cutoff = i - WSIZE;
     let bestLt = 0, bestGt = 0, len = 0;
     let d = record ? depth : Math.min(12, depth);
     if (node < 0 || node < cutoff) { child[ltSlot] = -1; child[gtSlot] = -1; return best; }
     if (!record && node === i - 1 && runs[i] === MAXLEN) {
-      child[ltSlot] = child[2 * node];
-      child[gtSlot] = child[2 * node + 1];
+      const slot = 2 * (node & BT_MASK);
+      child[ltSlot] = child[slot];
+      child[gtSlot] = child[slot + 1];
       return MAXLEN;
     }
     for (;;) {
       if (data[node + len] === data[i + len]) {
         len = Math.max(len + 1, Math.min(runs[i], runs[node], maxLen));
-        while (len + 16 <= maxLen && words[node + len] === words[i + len] &&
-            words[node + len + 4] === words[i + len + 4] &&
-            words[node + len + 8] === words[i + len + 8] &&
-            words[node + len + 12] === words[i + len + 12]) len += 16;
-        while (len + 4 <= maxLen && words[node + len] === words[i + len]) len += 4;
+        while (len + 16 <= maxLen && words.getUint32(node + len, true) === words.getUint32(i + len, true) &&
+            words.getUint32(node + len + 4, true) === words.getUint32(i + len + 4, true) &&
+            words.getUint32(node + len + 8, true) === words.getUint32(i + len + 8, true) &&
+            words.getUint32(node + len + 12, true) === words.getUint32(i + len + 12, true)) len += 16;
+        while (len + 4 <= maxLen && words.getUint32(node + len, true) === words.getUint32(i + len, true)) len += 4;
         while (len < maxLen && data[node + len] === data[i + len]) len++;
         if (len > best) {
           best = len;
@@ -207,20 +202,21 @@ export function findMatchesBT(data: Uint8Array, depth: number, _nice: number): M
           }
         }
         if (len >= maxLen || len >= lim) {
-          child[ltSlot] = child[2 * node];
-          child[gtSlot] = child[2 * node + 1];
+          const slot = 2 * (node & BT_MASK);
+          child[ltSlot] = child[slot];
+          child[gtSlot] = child[slot + 1];
           return best;
         }
       }
       if (data[node + len] < data[i + len]) {
         child[ltSlot] = node;
-        ltSlot = 2 * node + 1;
+        ltSlot = 2 * (node & BT_MASK) + 1;
         node = child[ltSlot];
         bestLt = len;
         if (bestGt < len) len = bestGt;
       } else {
         child[gtSlot] = node;
-        gtSlot = 2 * node;
+        gtSlot = 2 * (node & BT_MASK);
         node = child[gtSlot];
         bestGt = len;
         if (bestLt < len) len = bestLt;
@@ -294,36 +290,45 @@ type Parse = { len: Uint16Array; dist: Uint16Array; count: number }; // tokens i
 /** Shortest path over [a, b) under `model`. Returns tokens. */
 function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: Model, cost: Float64Array, chosenLen: Uint16Array, chosenDist: Uint16Array): Parse {
   const n = b - a;
-  cost.fill(Infinity, 0, n + 1);
+  cost.fill(Infinity);
   cost[0] = 0;
   const { mStart, mLen, mDist } = M;
   const reps = M.reps ?? [];
   const nr = reps.length;
+  const repEnd = new Int32Array(nr);
   const lit = model.lit, lenC = model.len, distC = model.dist;
   for (let i = 0; i < n; i++) {
-    const c = cost[i];
+    const c = cost[i & COST_MASK];
+    cost[i & COST_MASK] = Infinity;
     const pos = a + i;
     const lc = c + lit[data[pos]];
-    if (lc < cost[i + 1]) { cost[i + 1] = lc; chosenLen[i + 1] = 1; }
+    const next = (i + 1) & COST_MASK;
+    if (lc < cost[next]) { cost[next] = lc; chosenLen[i + 1] = 1; }
     const k1 = mStart[pos + 1];
     const k0 = mStart[pos];
     const room = n - i;
     // the popular distances: their whole run, and its short prefixes
     for (let r = 0; r < nr; r++) {
-      const rp = reps[r];
-      let L = rp.run[pos - rp.start];
+      const d = reps[r];
+      let end = repEnd[r];
+      if (end <= pos) {
+        if (pos < d || data[pos] !== data[pos - d]) continue;
+        end = pos + 1;
+        while (end < b && data[end] === data[end - d]) end++;
+        repEnd[r] = end;
+      }
+      let L = end - pos;
       if (L < 3) continue;
       if (L > MAXLEN) L = MAXLEN;
-      if (L > room) L = room;
-      if (L < 3) continue;
-      const d = rp.d;
       const dc = c + distC[DIST_CODE[d]];
       let nc = dc + lenC[L];
-      if (nc < cost[i + L]) { cost[i + L] = nc; chosenLen[i + L] = L; chosenDist[i + L] = d; }
+      const target = (i + L) & COST_MASK;
+      if (nc < cost[target]) { cost[target] = nc; chosenLen[i + L] = L; chosenDist[i + L] = d; }
       const top = L >= REP_LONG ? 2 : L - 1 < REP_SHORT ? L - 1 : REP_SHORT;
       for (let l = 3; l <= top; l++) {
         nc = dc + lenC[l];
-        if (nc < cost[i + l]) { cost[i + l] = nc; chosenLen[i + l] = l; chosenDist[i + l] = d; }
+        const end = (i + l) & COST_MASK;
+        if (nc < cost[end]) { cost[end] = nc; chosenLen[i + l] = l; chosenDist[i + l] = d; }
       }
     }
     let dc = Infinity, d = 0;
@@ -334,7 +339,8 @@ function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: M
       const bottom = k === k0 ? 3 : mLen[k - 1] + 1;
       for (let l = top; l >= bottom; l--) {
         const nc = dc + lenC[l];
-        if (nc < cost[i + l]) { cost[i + l] = nc; chosenLen[i + l] = l; chosenDist[i + l] = d; }
+        const end = (i + l) & COST_MASK;
+        if (nc < cost[end]) { cost[end] = nc; chosenLen[i + l] = l; chosenDist[i + l] = d; }
       }
     }
   }
@@ -356,7 +362,8 @@ function parseRange(data: Uint8Array, a: number, b: number, M: Matches, model: M
 /** Greedy longest-match parse with one step of lazy evaluation, the first model's statistics. */
 function greedyParse(data: Uint8Array, a: number, b: number, M: Matches): Parse {
   const n = b - a;
-  const len = new Uint16Array(n), dist = new Uint16Array(n);
+  let len = new Uint16Array(Math.min(n, Math.max(1024, n >>> 4)));
+  let dist = new Uint16Array(len.length);
   let count = 0;
   const { mStart, mLen, mDist } = M;
   const longest = (pos: number) => {
@@ -366,6 +373,12 @@ function greedyParse(data: Uint8Array, a: number, b: number, M: Matches): Parse 
   };
   let i = a;
   while (i < b) {
+    if (count === len.length) {
+      const cap = Math.min(n, 2 * count);
+      const nextLen = new Uint16Array(cap), nextDist = new Uint16Array(cap);
+      nextLen.set(len); nextDist.set(dist);
+      len = nextLen; dist = nextDist;
+    }
     const L = longest(i);
     if (L >= 3 && !(i + 1 < b && longest(i + 1) > L + 1)) {
       len[count] = L;
@@ -607,16 +620,14 @@ function bitsOfParse(data: Uint8Array, a: number, p: Parse): number {
 }
 
 /** Iterated optimal parse of [a, b): the cheapest of `passes` model refinements. */
-function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: number, start: Model | null, buf: { cost: Float64Array; cl: Uint16Array; cd: Uint16Array }): { p: Parse; bits: number } {
+function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: number, start: Model | Parse, buf: { cost: Float64Array; cl: Uint16Array; cd: Uint16Array }): { p: Parse; bits: number } {
   let best: { p: Parse; bits: number } | null = null;
   let model: Model;
-  if (start) model = start;
-  else {
-    const g = greedyParse(data, a, b, M);
-    const st = statsOf(data, a, g);
-    best = { p: g, bits: blockBits(st) };
+  if ('count' in start) {
+    const st = statsOf(data, a, start);
+    best = { p: start, bits: blockBits(st) };
     model = modelOf(st);
-  }
+  } else model = start;
   for (let it = 0; it < passes; it++) {
     const p = parseRange(data, a, b, M, model, buf.cost, buf.cl, buf.cd);
     const st = statsOf(data, a, p);
@@ -633,10 +644,6 @@ function refine(data: Uint8Array, a: number, b: number, M: Matches, passes: numb
 
 /** Split points (token indices) for a parse, recursively where two blocks cost less than one. */
 function splitTokens(data: Uint8Array, a: number, p: Parse, maxBlocks: number): number[] {
-  // prefix byte positions of tokens
-  const posOf = new Int32Array(p.count + 1);
-  posOf[0] = a;
-  for (let t = 0; t < p.count; t++) posOf[t + 1] = posOf[t] + p.len[t];
   // cumulative symbol counts every SPLIT_GRAIN tokens: a range's counts are two rows' difference
   const G = SPLIT_GRAIN;
   const nck = Math.floor(p.count / G) + 1; // checkpoints at token G*c, plus the end
@@ -694,7 +701,12 @@ function splitTokens(data: Uint8Array, a: number, p: Parse, maxBlocks: number): 
       blocks++;
     }
   }
-  return splits.sort((x, y) => x - y).map((c) => posOf[tokAt(c)]);
+  let pos = a, t = 0;
+  return splits.sort((x, y) => x - y).map((c) => {
+    const end = tokAt(c);
+    while (t < end) pos += p.len[t++];
+    return pos;
+  });
 }
 
 /** A pass that saves less than this share of the bits ends the refinement. */
@@ -705,12 +717,19 @@ const SPLIT_GRAIN = 112;
 /** Bits a split must save to be made. */
 const SPLIT_GAIN = 48;
 
+const parseBuf = { cost: new Float64Array(COST_MASK + 1), cl: new Uint16Array(0), cd: new Uint16Array(0) };
+
 /** The zlib stream of `data`. */
 export function deflateOptimal(data: Uint8Array, o: Options, M: Matches = findMatches(data, o.depth, o.nice)): Uint8Array {
   const n = data.length;
-  const buf = { cost: new Float64Array(n + 1), cl: new Uint16Array(n + 1), cd: new Uint16Array(n + 1) };
-  if (o.reps > 0 && !M.reps) M.reps = popularDistances(greedyParse(data, 0, n, M), o.reps).map((d) => repOf(data, d));
-  const whole = refine(data, 0, n, M, o.passes, null, buf);
+  const buf = parseBuf;
+  if (buf.cl.length <= n) {
+    buf.cl = new Uint16Array(n + 1);
+    buf.cd = new Uint16Array(n + 1);
+  }
+  const greedy = greedyParse(data, 0, n, M);
+  if (o.reps > 0 && !M.reps) M.reps = popularDistances(greedy, o.reps);
+  const whole = refine(data, 0, n, M, o.passes, greedy, buf);
   const cuts = o.maxBlocks > 1 ? splitTokens(data, 0, whole.p, o.maxBlocks) : [];
   const bounds = [0, ...cuts, n];
   const w = new BitWriter(Math.max(1024, n >>> 2));
@@ -721,7 +740,7 @@ export function deflateOptimal(data: Uint8Array, o: Options, M: Matches = findMa
     if (bounds.length > 2 && o.blockPasses > 0) {
       const sub = sliceParse(whole.p, a, b);
       const start = modelOf(statsOf(data, a, sub));
-      const local = o.reps ? popularDistances(sub, o.reps).map(d => M.reps?.find(rep => rep.d === d) ?? repOf(data, d, a, b)) : [];
+      const local = o.reps ? popularDistances(sub, o.reps) : [];
       const r = refine(data, a, b, { ...M, reps: local }, o.blockPasses, start, buf);
       p = bitsOfParse(data, a, sub) <= r.bits ? sub : r.p;
     } else p = bounds.length > 2 ? sliceParse(whole.p, a, b) : whole.p;
