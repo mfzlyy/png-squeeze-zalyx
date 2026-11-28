@@ -32,14 +32,6 @@ test('preserves matches across block boundaries and window rollover', () => {
   assert.deepEqual(optimizeDeflate(raw, 1024), compressed);
 });
 
-test('joins bounded Deflate bands into one lossless zlib stream', () => {
-  const pitch = 1024;
-  const raw = Buffer.concat([noise(32 * pitch), Buffer.alloc(40 * pitch, 97), noise(32 * pitch)]);
-  const compressed = deflate.optimizeDeflateBands(raw, pitch, 1, 31);
-  assert.deepEqual(inflateSync(compressed), raw);
-  assert.deepEqual(deflate.optimizeDeflateBands(raw, pitch, 1, 31), compressed);
-});
-
 test('preserves multichannel periods interrupted by row boundaries', () => {
   const pitch = 769;
   const raw = Buffer.alloc(pitch * 96);

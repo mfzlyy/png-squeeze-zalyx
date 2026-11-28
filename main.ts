@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { crc32, deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
-import { optimizeDeflate, optimizeDeflateBands } from './deflate.mjs';
+import { mixDeflateBands, optimizeDeflate } from './deflate.mjs';
 
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 
@@ -181,11 +181,11 @@ function paeth(a, b, c) {
   return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
 }
 
-function rowFilters({ bpp, data }, width, height) {
+function rowFilters({ bpp, data }, width, height, context) {
   const stride = width * bpp;
   const pitch = stride + 1;
   const filters = Array.from({ length: 5 }, () => Buffer.allocUnsafe(pitch * height));
-  const adaptive = Array.from({ length: 4 }, () => Buffer.allocUnsafe(pitch * height));
+  const adaptive = Array.from({ length: context ? 5 : 4 }, () => Buffer.allocUnsafe(pitch * height));
   const pairs = new Uint32Array(65536);
   const histogram = new Uint32Array(256);
   const entropy = Float64Array.from({ length: pitch + 1 }, (_, i) => i && i * Math.log2(i));
@@ -239,6 +239,12 @@ function rowFilters({ bpp, data }, width, height) {
         entropyCost - (previous[2] === f ? 40 : 0),
         changes + distinct * 2 - (previous[3] === f ? 9 : 0),
       ];
+      if (context) {
+        const dictionary = adaptive[4].subarray(Math.max(0, offset - 32768), offset);
+        const rowData = row.subarray(offset, offset + pitch);
+        const cost = deflateRawSync(rowData, { level: 4, memLevel: 6, dictionary }).length;
+        scoresForFilter.push(cost - (previous[4] === f ? 0.5 : 0));
+      }
       for (let k = 0; k < adaptive.length; k++) {
         if (scoresForFilter[k] < scores[k]) {
           scores[k] = scoresForFilter[k];
@@ -378,13 +384,28 @@ function withOpaqueAlpha(raw, width, height, channels) {
   return enlarged;
 }
 
+function sampleRatio({ raw, form }, width, height) {
+  const pitch = width * form.bpp + 1;
+  let optimal = 0;
+  let standard = 0;
+  for (let band = 1; band <= 2; band++) {
+    const start = Math.floor((height - 6) * band / 3);
+    const sample = raw.subarray(start * pitch, (start + 6) * pitch);
+    optimal += optimizeDeflate(sample, pitch, 1, form.bpp).length;
+    standard += deflateSync(sample, { level: 9, memLevel: 9 }).length;
+  }
+  return optimal / standard;
+}
+
 function squeeze({ width, height, rgba }) {
   const screened = [];
   let unfilteredPalette;
+  let richForm;
+  let richFilters;
   for (const form of colorForms(rgba, width)) {
     const extra = (form.palette ? form.palette.length + 12 : 0) +
       (form.transparency ? form.transparency.length + 12 : 0);
-    const filters = rowFilters(form, width, height);
+    const filters = rowFilters(form, width, height, form.type !== 2 && form.type !== 3);
     const pitch = width * form.bpp + 1;
     const mixed = [];
     if (form.type !== 3) {
@@ -395,6 +416,10 @@ function squeeze({ width, height, rgba }) {
       mixed.push(mixRows(base, pitch, height, 9, 4));
       mixed.push(planRows([filters[0], filters[2], filters[4], filters[8], mixed[0]], pitch, height));
       if (form.bpp > 1) mixed.push(chooseRowPath(filters, pitch, height));
+    }
+    if (form.bpp >= 3) {
+      richForm = form;
+      richFilters = [filters[0], filters[1], filters[2], filters[4], mixed[0], mixed[1]];
     }
     filters.push(...mixed);
     for (const raw of filters) {
@@ -407,7 +432,7 @@ function squeeze({ width, height, rgba }) {
       }
       screened.push(candidate);
       screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
-      if (screened.length > 2) screened.pop();
+      if (screened.length > 5) screened.pop();
     }
   }
   const direct = screened.find((s) => (s.form.type === 0 || s.form.type === 2) && !s.form.transparency);
@@ -417,25 +442,39 @@ function squeeze({ width, height, rgba }) {
     const stream = deflateSync(raw, { level: 6, memLevel: 8 });
     screened.push({ form, raw, stream, extra: 0 });
     screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
-    if (screened.length > 2) screened.pop();
+    screened.pop();
   }
   let winner = screened[0];
-  for (const [index, candidate] of screened.slice(0, 2).entries()) {
+  for (const [index, candidate] of screened.slice(0, 3).entries()) {
     const stream = deflateSync(candidate.raw, { level: candidate.form.bpp === 1 ? 9 : index === 0 ? 8 : 7, memLevel: 9 });
     if (stream.length < candidate.stream.length) candidate.stream = stream;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }
-  const finalists = [winner];
+  screened.sort((a, b) => a.stream.length + a.extra - b.stream.length - b.extra);
+  const zlibSize = winner.stream.length + winner.extra;
+  const finalists = screened
+    .filter((candidate) => candidate.stream.length + candidate.extra <= zlibSize * 1.055)
+    .slice(0, 3)
+    .map((candidate) => ({
+      candidate, estimate: candidate.stream.length * (0.65 + 0.35 * sampleRatio(candidate, width, height)) + candidate.extra,
+    }))
+    .sort((a, b) => a.estimate - b.estimate).slice(0, 1).map(({ candidate }) => candidate);
   if (unfilteredPalette && winner.form.type === 3 && !finalists.includes(unfilteredPalette)) {
     finalists.push(unfilteredPalette);
   }
-  for (const candidate of finalists) {
-    const { raw, form } = candidate;
-    if (raw.length > 1_000_000 && candidate.stream.length * 8 > raw.length) continue;
-    const pitch = width * form.bpp + 1;
-    const optimized = raw.length <= 1_000_000
-      ? optimizeDeflate(raw, pitch, 2, form.bpp, false)
-      : optimizeDeflateBands(raw, pitch, form.bpp, 180);
+  for (const [index, candidate] of finalists.entries()) {
+    const pitch = width * candidate.form.bpp + 1;
+    let { raw } = candidate;
+    const complex = candidate.form === richForm && candidate.stream.length * 42 >= raw.length;
+    if (complex) {
+      const mixed = mixDeflateBands([raw, ...richFilters.filter((filter) => filter !== raw)], pitch, candidate.form.bpp, 64);
+      if (!mixed.equals(raw)) {
+        const stream = deflateSync(mixed, { level: 8, memLevel: 9 });
+        if (stream.length < candidate.stream.length) raw = mixed;
+      }
+    }
+    const rounds = index === 0 ? (candidate.form.bpp === 1 ? 3 : 2) : 1;
+    const optimized = optimizeDeflate(raw, pitch, rounds, candidate.form.bpp, index === 0);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }

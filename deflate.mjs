@@ -752,53 +752,31 @@ function greedy(data, { offsets, pages }) {
   return out;
 }
 
-function selectDeflate(data, pitch, rounds, channels, deep) {
+export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep = rounds >= 3) {
   const matches = matchTable(data, pitch, channels, deep);
   const initial = greedy(data, matches);
   let blocks = split(initial);
-  let best;
-  const consider = (tokens, blocks) => {
-    const bytes = Math.ceil(blocks.reduce((sum, block) => sum + block.cost, 0) / 8);
-    if (!best || bytes < best.bytes) best = { tokens, blocks, bytes };
-  };
-  consider(initial, blocks);
+  let best = pack(data, initial, blocks);
   let repeats = null;
   for (let i = 0; i < rounds; i++) {
     const tokens = parse(data, matches, blocks, channels, repeats, deep && i >= 2 && i % 2 === 0);
     if (deep && i === 1 && rounds > 2) repeats = frequentMatches(data, tokens, channels);
     blocks = split(tokens, deep && i >= 1 ? 768 : 1024);
-    consider(tokens, blocks);
+    const stream = pack(data, tokens, blocks);
+    if (best.length > stream.length) best = stream;
     if (i >= 1 || rounds === 1) {
       const finer = split(tokens, deep ? 448 : 576);
       const polished = polishBlocks(tokens, finer);
-      consider(tokens, polished);
+      const alternative = pack(data, tokens, polished);
+      if (best.length > alternative.length) best = alternative;
       if (i >= 1 && finer.length >= 2) {
         const refined = polishBlocks(tokens, refineBlocks(tokens, finer));
-        consider(tokens, refined);
+        const alternative = pack(data, tokens, refined);
+        if (best.length > alternative.length) best = alternative;
       }
     }
   }
   return best;
-}
-
-export function optimizeDeflate(data, pitch = 0, rounds = 2, channels = 1, deep = rounds >= 3) {
-  const { tokens, blocks } = selectDeflate(data, pitch, rounds, channels, deep);
-  return pack(data, tokens, blocks);
-}
-
-export function optimizeDeflateBands(data, pitch, channels, rows) {
-  const tokens = [];
-  const blocks = [];
-  const step = rows * pitch;
-  for (let at = 0; at < data.length; at += step) {
-    const band = selectDeflate(data.subarray(at, at + step), pitch, 1, channels, false);
-    const offset = tokens.length;
-    for (const token of band.tokens) tokens.push(token);
-    for (const block of band.blocks) {
-      blocks.push({ ...block, low: block.low + offset, high: block.high + offset });
-    }
-  }
-  return pack(data, tokens, blocks);
 }
 
 export function mixDeflateBands(choices, pitch, channels, band = 60) {
