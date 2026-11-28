@@ -272,8 +272,11 @@ function mixRows(alternatives, pitch, height, band, lookahead = 0) {
     if (lookahead) trial.set(alternatives[0].subarray(end, after), end - start);
     let size = Infinity;
     let best;
+    const seen = [];
     for (const raw of alternatives) {
       const part = raw.subarray(start, end);
+      if (seen.some((other) => other.equals(part))) continue;
+      seen.push(part);
       if (lookahead) trial.set(part);
       const bytes = deflateRawSync(lookahead ? trial.subarray(0, after - start) : part, {
         level: 4, memLevel: 7, dictionary,
@@ -297,12 +300,19 @@ function planRows(choices, pitch, height) {
   for (let g = 0; g < count; g++) {
     const start = g * band * pitch;
     const end = Math.min(height, (g + 1) * band) * pitch;
+    const rows = choices.map((raw) => raw.subarray(start, end));
+    const dictionaries = choices.map((raw) => raw.subarray(Math.max(0, start - 32768), start));
+    const rowKeys = rows.map((part) => rows.findIndex((other) => other.equals(part)));
+    const dictionaryKeys = dictionaries.map((part) => dictionaries.findIndex((other) => other.equals(part)));
+    const lengths = new Uint32Array(n * n);
     const next = new Float64Array(n).fill(Infinity);
     for (let state = 0; state < n; state++) {
-      const raw = choices[state].subarray(start, end);
       for (let prior = 0; prior < (g ? n : 1); prior++) {
-        const dictionary = choices[prior].subarray(Math.max(0, start - 32768), start);
-        const cost = costs[prior] + deflateRawSync(raw, { level: 3, memLevel: 6, dictionary }).length;
+        const key = rowKeys[state] * n + dictionaryKeys[prior];
+        const bytes = lengths[key] ||= deflateRawSync(rows[state], {
+          level: 3, memLevel: 6, dictionary: dictionaries[prior],
+        }).length;
+        const cost = costs[prior] + bytes;
         if (cost < next[state]) {
           next[state] = cost;
           previous[g * n + state] = prior;
@@ -435,8 +445,8 @@ function squeeze({ width, height, rgba }) {
     screened.pop();
   }
   let winner = screened[0];
-  for (const candidate of screened.slice(0, 3)) {
-    const stream = deflateSync(candidate.raw, { level: candidate.form.bpp === 1 ? 9 : 8, memLevel: 9 });
+  for (const [index, candidate] of screened.slice(0, 3).entries()) {
+    const stream = deflateSync(candidate.raw, { level: candidate.form.bpp === 1 ? 9 : index === 0 ? 8 : 7, memLevel: 9 });
     if (stream.length < candidate.stream.length) candidate.stream = stream;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }
@@ -457,13 +467,14 @@ function squeeze({ width, height, rgba }) {
     let { raw } = candidate;
     const complex = candidate.form === richForm && candidate.stream.length * 42 >= raw.length;
     if (complex) {
-      const mixed = mixDeflateBands([raw, ...richFilters.filter((filter) => filter !== raw)], pitch, candidate.form.bpp, 32);
+      const mixed = mixDeflateBands([raw, ...richFilters.filter((filter) => filter !== raw)], pitch, candidate.form.bpp, 64);
       if (!mixed.equals(raw)) {
         const stream = deflateSync(mixed, { level: 8, memLevel: 9 });
         if (stream.length < candidate.stream.length) raw = mixed;
       }
     }
-    const optimized = optimizeDeflate(raw, pitch, complex ? 4 : index === 0 ? 3 : 2, candidate.form.bpp, index === 0);
+    const rounds = index === 0 ? (candidate.form.bpp === 1 ? 3 : 2) : 1;
+    const optimized = optimizeDeflate(raw, pitch, rounds, candidate.form.bpp, index === 0);
     if (optimized.length < candidate.stream.length) candidate.stream = optimized;
     if (candidate.stream.length + candidate.extra < winner.stream.length + winner.extra) winner = candidate;
   }
